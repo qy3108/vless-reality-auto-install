@@ -87,11 +87,15 @@
 
 ### REALITY 最低客户端版本
 
-脚本不设置低版本 `minClientVer`，也不把该字段改成 `1.0.0` 来迁就旧客户端。
+脚本要求服务端 Xray-core 至少为 `26.9.8`，并在本项目管理的 REALITY 入站中显式写入：
 
-**注意 Xray-core 的默认行为：从 v26.7.11 起，REALITY 服务端在 `minClientVer` 留空时，默认最低客户端版本为 `26.3.27`。** 因此本项目有意保留这个上游默认门槛，不主动降低它。
+```json
+"minClientVer": "26.3.27"
+```
 
-这意味着客户端 REALITY 握手中报告的版本必须达到该门槛。仍报告 `1.8.2` 等旧版本号的客户端（例如部分 Mihomo / Clash Meta 构建）可能无法通过 REALITY 验证，即使域名、UUID、Public Key 和 Short ID 都正确。应升级客户端内核；本项目不会为了兼容旧握手而降低服务端门槛。
+这不是为了降低门槛，而是把 Xray-core 从 v26.7.11 起采用的默认最低客户端版本明确写入配置，避免未来默认值变化造成行为不透明。重跑脚本时，如果原有受管入站设置了高于 `26.3.27` 的 `minClientVer`，脚本会保留较高值，不会自动降低。
+
+客户端 REALITY 握手中报告的版本必须达到最终配置的最低值。仍报告 `1.8.2` 等旧版本号的客户端（例如部分 Mihomo / Clash Meta 构建）可能无法通过 REALITY 验证，即使域名、UUID、Public Key 和 Short ID 都正确。应升级客户端内核；本项目不会为了兼容旧握手而降低服务端门槛。
 
 `minClientVer` 检查的是 REALITY 握手中客户端报告的 Xray 版本，不等于检查客户端软件名称或浏览器指纹。客户端是否兼容，应以实际内核版本和 REALITY 握手实现为准。
 
@@ -102,7 +106,9 @@
 - `geosite:cn`：匹配中国大陆域名。
 - `geoip:cn`：匹配中国大陆 IPv4 / IPv6 目的地址。
 
-两条规则分别匹配域名和 IP，命中后交给 `blackhole` 丢弃。若原 `routing.domainStrategy` 为 `AsIs`，脚本改为 `IPIfNonMatch`，使域名规则未命中时再执行 IP 检查；现有 `IPIfNonMatch` / `IPOnDemand` 保留。其他路由规则保留在中国大陆拦截规则之后。
+两条规则分别匹配域名和 IP，命中后交给 `blackhole` 丢弃。为避免 `IPIfNonMatch` 在后续其他规则已经匹配域名时跳过 IP 检查，脚本会将全局 `routing.domainStrategy` 设为 `IPOnDemand`：当路由处理到 `geoip:cn` 规则时，必要时先解析域名再判断目的 IP。中国大陆两条规则位于其他普通路由规则之前，其他既有规则仍会保留在其后。
+
+**重要影响：**`domainStrategy` 是 Xray 的全局路由设置，不只作用于本项目 VLESS 入站。设置为 `IPOnDemand` 后，其他入站/规则在遇到 IP 条件时也可能触发域名解析。脚本的中国大陆拦截规则本身仍通过 `inboundTag` 限定为本项目管理的 VLESS 入站。如果你的现有配置依赖特殊的域名解析/路由行为，部署前应检查这一全局设置。
 
 脚本调用官方安装器的 `update-geodata`，更新 GeoIP Full 和 GeoSite Expanded 数据：首次配置时更新，每周 Xray 自动更新时再次更新，并在更新失败时恢复旧数据库。
 
@@ -154,7 +160,7 @@ bash /root/vless-reality-auto-install.sh
 | Xray 配置 | `/usr/local/etc/xray/config.json` |
 | GeoIP / GeoSite | `/usr/local/share/xray/geoip.dat`、`geosite.dat` |
 | 私钥、UUID、shortId | `/root/vless-reality/state.json` |
-| 分享链接和 PNG 二维码 | `/root/vless-reality/share/` |
+| 分享链接、PNG 二维码和 README.txt | `/root/vless-reality/share/` |
 | 配置与更新备份 | `/root/vless-reality/backups/` |
 | Nginx 回落配置 | `/etc/nginx/conf.d/vless-reality-fallback.conf` |
 | Nginx HTTP-01 配置 | `/etc/nginx/conf.d/vless-reality-acme-http.conf` |
@@ -167,6 +173,12 @@ bash /root/vless-reality-auto-install.sh
 | Xray 自动更新服务 | `vless-reality-xray-update.service` |
 | Xray 自动更新 timer | `vless-reality-xray-update.timer` |
 
+### 分享链接和二维码
+
+每个客户端地址族会生成一个 `.txt` 分享链接和一个 `.png` 二维码；`README.txt` 仅保存说明和链接，不会生成二维码。PNG 使用较大的模块像素尺寸（`-s 10`）、四模块静区（`-m 4`）和中等级别纠错（`-l M`），便于保存后放大扫描。
+
+安装完成时也会在 SSH 终端显示二维码。终端优先使用黑白 ANSI 背景块渲染，每个 QR 模块占两个字符宽度，以改善终端字符比例和识别率。若当前终端列数不足，脚本会提示并退回紧凑终端格式；建议扩大 SSH 窗口，或直接扫描 `/root/vless-reality/share/` 中对应的 PNG 文件。终端自动换行可能破坏二维码，不能把被换行的二维码当作有效图像。
+
 `state.json`、Xray 配置、证书私钥、acme.sh 配置和分享目录包含敏感信息。**不要上传到公开 GitHub，也不要公开分享。**
 
 首次运行会创建简单的默认网站首页；重跑时不会覆盖自定义 `index.html`。可将自己的静态网站文件放入 `/var/www/vless-reality/`。
@@ -178,6 +190,7 @@ bash /root/vless-reality-auto-install.sh
 - 使用 XTLS 官方安装器更新 Xray-core，再使用 `update-geodata` 更新地理数据库。
 - 更新后检查版本、数据库文件并执行 `xray run -test`，通过后才重启服务。
 - 更新或重启失败时恢复之前的 Xray 二进制、配置和 Geo 数据，并尝试重启旧版本。
+- 安装事务成功提交后，保留最近 8 份安装备份；每周更新成功后，保留最近 8 份更新备份。清理只在成功后进行，不会先删除本次失败回滚所需的备份。
 - 自动更新会重启整个 Xray 服务；同一 Xray 进程承载的其他协议/入站也可能短暂中断。脚本不会主动修改其他协议配置。
 
 ## 9. 常用管理命令
