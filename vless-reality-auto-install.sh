@@ -992,49 +992,68 @@ PYHOST
     echo '分享链接：'
     echo "$link"
     echo
-    echo '高分辨率终端二维码（小火箭 / v2rayNG / XrayNG）：'
+    echo '高对比度终端二维码（小火箭 / v2rayNG / XrayNG）：'
     if qrencode -t ASCII -m 4 -l M "$link" > "$TMP_DIR/qr-ascii.txt"; then
         if python3 - "$TMP_DIR/qr-ascii.txt" <<'PYQR'
 from pathlib import Path
 import shutil,sys
 
-rows=Path(sys.argv[1]).read_text(encoding='ascii').splitlines()
-if not rows or len({len(row) for row in rows}) != 1 or len(rows[0]) % 2:
+raw_rows=Path(sys.argv[1]).read_text(encoding='ascii').splitlines()
+if not raw_rows or len({len(row) for row in raw_rows}) != 1 or len(raw_rows[0]) % 2:
     raise SystemExit('qrencode ASCII 输出尺寸异常')
-if any(rows[y][x:x+2] not in ('##','  ')
-       for y in range(len(rows)) for x in range(0,len(rows[y]),2)):
+if any(raw_rows[y][x:x+2] not in ('##','  ')
+       for y in range(len(raw_rows)) for x in range(0,len(raw_rows[y]),2)):
     raise SystemExit('qrencode ASCII 输出包含无法识别的字符')
 
-required=len(rows[0])
-columns=shutil.get_terminal_size((120,40)).columns
-if columns < required:
+# Convert qrencode's two-character-wide ASCII modules to a boolean matrix.
+matrix=[[row[x:x+2] == '##' for x in range(0,len(row),2)] for row in raw_rows]
+module_width=len(matrix[0])
+if len(matrix) % 2:
+    matrix.append([False] * module_width)
+
+# Two QR rows are packed into one terminal cell using Unicode upper-half block.
+# This keeps each QR module close to square while using only one column/module.
+required_columns=module_width
+terminal_columns=shutil.get_terminal_size((100,40)).columns
+if terminal_columns < required_columns:
     print(
-        f'[WARN] 当前 SSH 终端宽度 {columns} 列，'
-        f'高分辨率二维码需要 {required} 列；请扩大终端窗口。',
+        f'[WARN] 当前 SSH 终端宽度 {terminal_columns} 列，'
+        f'二维码需要 {required_columns} 列；请扩大窗口后重新运行，或扫描 PNG。',
         file=sys.stderr
     )
     raise SystemExit(2)
 
-# Each QR module is two terminal columns wide. This compensates for the
-# terminal cell aspect ratio and produces nearly square, high-contrast modules.
-for row in rows:
+for y in range(0,len(matrix),2):
     output=[]
-    for x in range(0,len(row),2):
-        if row[x:x+2]=='##':
-            output.append('\033[40m  ')
+    last_style=None
+    for x in range(module_width):
+        top=matrix[y][x]
+        bottom=matrix[y+1][x]
+        if top and bottom:
+            style='40'       # both modules black: black cell
+            glyph=' '
+        elif not top and not bottom:
+            style='47'       # both modules white: white cell
+            glyph=' '
+        elif top and not bottom:
+            style='30;47'    # black upper half, white lower half
+            glyph='▀'
         else:
-            output.append('\033[47m  ')
+            style='37;40'    # white upper half, black lower half
+            glyph='▀'
+        if style != last_style:
+            output.append(f'\033[{style}m')
+            last_style=style
+        output.append(glyph)
     sys.stdout.write(''.join(output)+'\033[0m\n')
 PYQR
         then
             :
         else
-            warn '高分辨率终端二维码渲染失败，改用紧凑模式；建议扫描 PNG 文件。'
-            qrencode -t ANSIUTF8 -m 4 -l M "$link" || warn '终端二维码生成失败。'
+            warn '终端宽度不足或二维码渲染失败；请扩大 SSH 窗口，或扫描对应 PNG 文件。'
         fi
     else
-        warn 'ASCII 终端二维码生成失败，改用紧凑模式；建议扫描 PNG 文件。'
-        qrencode -t ANSIUTF8 -m 4 -l M "$link" || warn '终端二维码生成失败。'
+        warn 'ASCII 终端二维码生成失败；请扫描对应 PNG 文件。'
     fi
     echo "PNG 文件：${file%.txt}.png"
     echo
