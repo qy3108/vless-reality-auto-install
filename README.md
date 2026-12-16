@@ -1,11 +1,14 @@
 # VLESS + REALITY + Vision 自动安装脚本
 
-**版本：** `3.0.1`  
 **系统：** Debian / Ubuntu（systemd）  
 **架构：** amd64 / arm64  
 **协议：** VLESS + REALITY + Vision，TCP 443
 
 本项目只负责 **VLESS + REALITY + Vision**，不安装或配置 HY2。
+
+## 版本修正记录
+
+- `3.0.2`：证书密钥由 `ec-256` 改为 `ec-384`，兼容 acme.sh 3.1.8 及后续版本的默认安全策略；同时修复首次签发失败后可能留下域名配置文件、导致再次运行误走 `--renew` 的重试问题。
 
 ## 1. 本版本采用的结构：自己的域名 + 自己的网站（self-steal）
 
@@ -19,7 +22,7 @@
 | 服务端 `serverNames` | 与客户端 SNI 相同的自有域名 |
 | 服务端 REALITY `target` | `127.0.0.1:8443` |
 | 回落网站 | 本机 Nginx，监听 `127.0.0.1:8443` |
-| 网站证书 | Let's Encrypt ECC 证书，SAN 覆盖自有域名 |
+| 网站证书 | Let's Encrypt ECDSA P-384 证书，SAN 覆盖自有域名 |
 
 工作方式：
 
@@ -39,7 +42,7 @@
 - 有公网 IPv6 且计划使用 IPv6 时，再配置 AAAA 记录指向 VPS 公网 IPv6。
 - 记录状态设为 **DNS only（灰云）**，不要代理到 Cloudflare CDN。
 
-**不需要 Cloudflare API Token。** 证书使用 Let's Encrypt 的 HTTP-01 验证：acme.sh 在本机网站目录临时写入验证文件，Let's Encrypt 通过 `http://你的域名/.well-known/acme-challenge/...` 从公网 TCP 80 读取它。Cloudflare 只负责普通 DNS 解析，脚本不会调用 Cloudflare API，也不会修改你的 A/AAAA 记录或灰云/橙云状态。
+**不需要 Cloudflare API Token。** 证书使用 Let's Encrypt 的 HTTP-01 验证，密钥类型固定为 ECDSA P-384（acme.sh 参数 `--keylength ec-384`）：acme.sh 在本机网站目录临时写入验证文件，Let's Encrypt 通过 `http://你的域名/.well-known/acme-challenge/...` 从公网 TCP 80 读取它。Cloudflare 只负责普通 DNS 解析，脚本不会调用 Cloudflare API，也不会修改你的 A/AAAA 记录或灰云/橙云状态。
 
 因此需要满足：
 
@@ -117,6 +120,7 @@ bash /root/vless-reality-auto-install.sh
 | 回落网站目录 | `/var/www/vless-reality/` |
 
 首次安装会在该目录创建一个简单的默认首页；后续重跑脚本不会覆盖你自定义的 `index.html`。你可以把自己的网站静态文件放入此目录。
+
 | 证书部署目录 | `/etc/nginx/ssl/vless-reality/<域名>/` |
 | acme.sh 配置及续期任务 | `/root/.acme.sh/` |
 | 防火墙应用脚本 | `/usr/local/sbin/vless-reality-firewall` |
