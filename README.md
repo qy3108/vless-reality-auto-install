@@ -1,107 +1,85 @@
 # VLESS + REALITY + Vision 自动安装脚本
 
-**版本：** `2.0.0`  
+**版本：** `3.0.0`  
 **系统：** Debian / Ubuntu（systemd）  
 **架构：** amd64 / arm64  
 **协议：** VLESS + REALITY + Vision，TCP 443
 
-这是一个通用的 VPS 入站安装脚本。每台 VPS 独立运行一次，安装时输入该 VPS 自己的 Cloudflare 二级域名、IP 地址族和 REALITY 目标站点。脚本不绑定特定域名、不限制 VPS 数量。
+本项目只负责 **VLESS + REALITY + Vision**，不安装或配置 HY2。
 
-> **证书说明：VLESS + REALITY 不需要为 VPS 域名申请 SSL 证书。** 本项目不安装 Certbot/Nginx，不申请 Let's Encrypt 证书，不需要 Cloudflare API Token，也不开放 TCP 80。
+## 1. 本版本采用的结构：自己的域名 + 自己的网站（self-steal）
 
-## 1. 网络和域名设计
+每台 VPS 使用自己的 Cloudflare 二级域名，例如 `nl01.example.com`。Cloudflare DNS 记录保持 **DNS only（灰云）**，A/AAAA 指向这台 VPS。
 
-每台 VPS 使用一个自己的 CF 二级域名，DNS 记录设为 **DNS only（灰云）**：
-
-| VPS | 客户端连接域名 | DNS 记录 |
-|---|---|---|
-| VPS 1 | `a.abc.com` | A/AAAA 指向 VPS 1 |
-| VPS 2 | `b.abc.com` | A/AAAA 指向 VPS 2 |
-| VPS 3 | `c.abc.com` | A/AAAA 指向 VPS 3 |
-
-需要严格区分两个域名：
-
-- **连接域名**：你自己的 CF 二级域名，例如 `a.abc.com`。客户端用它连接 VPS，脚本会检查所选 A/AAAA 记录是否指向当前 VPS。
-- **REALITY 目标域名 / SNI**：另行输入的真实 TLS 目标站点域名。脚本把它配置为 `target: 目标域名:443`，并写入 `serverNames`。它不是你的 VPS 连接域名。
-
-REALITY 不使用你为 VPS 申请的证书，但仍然需要配置可用的目标站点。目标站点应能从 VPS 访问 TCP 443，且其 TLS 证书覆盖所填写的 SNI。任何目标域名都不能保证永远不受网络干扰或封锁。
-
-## 2. 固定参数
-
-| 项目 | 设置 |
+| 项目 | 配置 |
 |---|---|
-| 入站协议 | VLESS + REALITY + Vision |
-| 传输 | TCP（Xray `network: raw`） |
-| 入站端口 | TCP `443` |
-| Flow | `xtls-rprx-vision` |
-| SSH 防火墙放行 | TCP `10085` |
-| 地址族 | IPv4 / IPv6 / 双栈，安装时选择 |
-| VPS 连接域名 | 每台 VPS 运行时输入自己的 CF 子域名 |
-| REALITY SNI / dest | 每台 VPS 运行时输入目标域名；dest 自动使用 `域名:443` |
-| 证书 | 不需要 |
-| TCP 80 | 不开放、不使用 |
-| UDP 443 | 完全不处理：不检查、不开放、不关闭、不修改 |
-| 上游 SOCKS5 | 不安装、不配置 |
-| 默认出站 | 无既有出站时添加 Xray `freedom`（VPS 直连）；已有 outbounds/routing 则保留 |
+| 客户端 Address / Server | VPS 公网 IP（IPv4 或 IPv6） |
+| 客户端 Port | TCP `443` |
+| 客户端 SNI / ServerName | 自己的 CF 二级域名，例如 `nl01.example.com` |
+| 服务端 `serverNames` | 与客户端 SNI 相同的自有域名 |
+| 服务端 REALITY `target` | `127.0.0.1:8443` |
+| 回落网站 | 本机 Nginx，监听 `127.0.0.1:8443` |
+| 网站证书 | Let's Encrypt ECC 证书，SAN 覆盖自有域名 |
 
-## 3. 功能清单
+工作方式：
 
-### 安装和参数配置
+1. 客户端实际连接 VPS 公网 IP 的 TCP 443，连接地址不是域名。
+2. TLS SNI 使用自己的 CF 二级域名。
+3. 合法 REALITY 请求由 Xray 处理为 VLESS + Vision。
+4. 未通过 REALITY 认证的连接由 Xray 转发到 `127.0.0.1:8443`，由 Nginx 返回使用自有域名证书的本机网站。
+5. Nginx 只绑定 `127.0.0.1`，不会在公网开放 8443；Nginx 也会对非指定 SNI 返回关闭响应。
 
-- 检查 root、systemd、Debian/Ubuntu 和 amd64/arm64 环境。
-- 自动安装 curl、CA 证书、OpenSSL、Python 3、iproute2、iptables、qrencode 等依赖。
-- 自动探测公网 IPv4 / IPv6，允许选择 IPv4、IPv6 或双栈，并可手动确认地址。
-- 每台 VPS 单独输入自己的连接域名；支持不同主域名和任意数量的 VPS。
-- 检查连接域名 DNS 的 A/AAAA 记录是否匹配本次选择的 VPS 地址。
-- 单独输入 REALITY 目标域名，生成 `dest` 和 `serverNames` 配置。
-- 固定 TCP 443，不因端口占用而擅自改端口。
+`target` 与客户端连接地址不是同一个概念：**客户端 Address 填 VPS IP；服务端 target 填本机回落网站 `127.0.0.1:8443`。**
 
-### Xray / REALITY
+## 2. Cloudflare 和证书准备
 
-- 使用 XTLS 官方 Xray-install 安装 Xray-core（首次安装时）。
-- 自动生成 REALITY X25519 密钥和 shortId。
-- 自动生成 VLESS UUID，支持 1–100 个客户端账号。
-- 每个客户端使用独立 UUID 和备注，便于分配与撤销。
-- 生成客户端 VLESS 分享链接和 PNG 二维码。
-- 连接地址使用用户自己的 CF 二级域名；REALITY SNI 使用单独输入的目标域名。
-- 对 Xray 配置执行 `xray run -test`，通过后才替换配置。
-- 只管理 `vless-reality-v4-in` / `vless-reality-v6-in` 两个专属 tag；保留其他 inbound、outbound、routing、log 和其他顶层配置。
-- 密钥、UUID 和 shortId 保存在 root 私有状态文件中；重复运行时复用，不重新生成已有账号。
-- 如果发现旧版同名入站但没有本脚本状态文件，会安全停止，避免静默覆盖旧密钥或 UUID。
-- 已存在的另一个地址族入站不会因为本次只选 IPv4 或 IPv6 而被删除。
+在 Cloudflare DNS 中为这台 VPS 配置：
 
-### 防火墙
+- A 记录指向 VPS 公网 IPv4。
+- 有公网 IPv6 且计划使用 IPv6 时，再配置 AAAA 记录指向 VPS 公网 IPv6。
+- 记录状态设为 **DNS only（灰云）**，不要代理到 Cloudflare CDN。
 
-- 使用 iptables / ip6tables 的专属 `VLESS_REALITY_IN` 链，只添加自己的规则。
-- 放行 TCP 10085 和 TCP 443。
-- 阻断 IPv4 ICMP Echo Request 和 IPv6 ICMPv6 Echo Request（即外网 Ping 请求）。
-- 不关闭其他 ICMPv6 类型，保留 IPv6 邻居发现、路径 MTU 等必要报文。
-- 不修改 INPUT 默认策略，不清空 INPUT，不 flush 其他链，不安装/调用 `iptables-persistent` 去保存整套全局规则。
-- 安装专属 systemd oneshot 服务，在开机时重新应用本项目自己的防火墙规则。
-- 不修改 sshd 配置或 SSH 端口；只放行 TCP 10085。请确认 VPS 实际 SSH 端口确实是 10085，避免误锁 SSH。
-- 不修改云厂商安全组。需要在 VPS 提供商控制台另外放行 TCP 10085、TCP 443。
+安装时脚本会要求输入 Cloudflare API Token，以便通过 DNS-01 自动创建和删除 `_acme-challenge` TXT 记录。建议创建仅限本域名 Zone 的最小权限 Token：
 
-### Xray 自动更新
+- `Zone / DNS / Edit`
+- `Zone / Zone / Read`
 
-- 安装每周自动更新的 systemd timer（周日 04:20，带随机延迟）。
-- 更新前备份 Xray 二进制和配置。
-- 通过 XTLS 官方安装脚本更新 Xray-core。
-- 更新后先执行 Xray 配置测试，再重启服务。
-- 更新或重启失败时尝试恢复旧二进制和配置。
-- **注意：** Xray-core 更新会重启整个 Xray 服务。如果同一 Xray 进程还承载其他协议/入站，它们也可能短暂中断；脚本不会替你修改其他协议配置。
+脚本不会用 Token 修改 A/AAAA 记录、切换橙云/灰云或调整其他 Cloudflare 设置。Token 不会写进分享链接；acme.sh 会将 DNS API 凭据以明文保存在 root 私有配置文件中，脚本会将 `/root/.acme.sh/` 目录权限设为 `700`、配置文件权限设为 `600`。不要把 `/root/.acme.sh/` 或 `/root/vless-reality/` 上传到公开仓库。
 
-## 4. 安装前准备
+证书通过 DNS-01 签发，因此不需要 HTTP-01，不需要开放 TCP 80，也不需要把 TCP 443 临时交给 Certbot。脚本同时安装并启用系统 `cron`，acme.sh 安装每日续期任务；成功续期后自动 reload Nginx。
 
-1. VPS 使用 Debian 或 Ubuntu，具有 root 权限和 systemd。
-2. 在 Cloudflare DNS 中为本台 VPS 创建 A 记录，或按需要创建 AAAA 记录，指向本台 VPS 公网地址。
-3. 记录状态设为 **DNS only（灰云）**，不要启用 Cloudflare 代理。
-4. 确认 VPS 云安全组/云防火墙允许 TCP 10085 和 TCP 443。
-5. 确认 VPS 的 SSH 服务实际监听 TCP 10085。脚本不会更改 sshd 配置。
-6. 选择一个能从 VPS 访问的 REALITY 目标站点域名。它与自己的 CF 连接域名不是同一个概念。
+## 3. 固定端口与防火墙行为
 
-## 5. 一行安装
+| 端口 | 协议 | 用途 | 脚本行为 |
+|---|---|---|---|
+| `10085` | TCP | SSH | 防火墙放行；不修改 sshd 配置 |
+| `443` | TCP | VLESS + REALITY | 防火墙放行，Xray 监听 |
+| `8443` | TCP | Nginx 本机回落网站 | 仅监听 `127.0.0.1`，不对公网开放 |
+| `80` | TCP | 不使用 | 脚本不开放、不新增监听 |
+| `443` | UDP | 不属于本项目 | 完全不检查、不开放、不关闭、不修改 |
 
-建议将本项目文件放入你现有仓库的 `vless-reality/` 子目录，这样不会覆盖仓库根目录现有的 HY2 README 和脚本。仓库当前默认分支为 `main`。
+脚本使用独立的 iptables / ip6tables 链，只管理 TCP 10085、TCP 443 和 ICMP Echo Request 规则；不清空 INPUT，不修改 INPUT 默认策略，也不保存或覆盖系统全局防火墙规则。IPv6 只阻断 Echo Request，不阻断其他必要 ICMPv6 报文。
+
+脚本不会修改 SSH 端口或 sshd 配置。运行前必须确认 VPS 的 SSH 服务实际监听 TCP 10085，否则可能造成无法远程登录。云厂商安全组也需要单独放行 TCP 10085 和 TCP 443。
+
+## 4. Xray 安装和自动更新
+
+- 使用 XTLS 官方 Xray-install 安装/更新 Xray-core。
+- 自动生成 REALITY X25519 密钥、shortId 和 VLESS UUID。
+- 支持 1–100 个客户端账号，每个账号独立 UUID 和备注。
+- 生成客户端 VLESS 分享链接和 PNG 二维码；分享链接的 Address 只使用 VPS IP，SNI 使用自有域名。
+- 只管理 `vless-reality-v4-in` / `vless-reality-v6-in` 两个专属 inbound tag，保留其他 inbound、outbound、routing、log 和其他顶层配置。
+- 重复运行时复用已有密钥、shortId 和 UUID；不会静默删除现有客户端。
+- Xray 配置会先运行 `xray run -test`，通过后才替换配置。
+- 使用官方安装脚本的 `--no-update-service` 选项，已有 Xray systemd 服务文件不会被覆盖；首次安装时若服务文件缺失，仍会按官方脚本创建。
+- 每周日 VPS 本地时间 `04:20` 自动更新，随机延迟最多 30 分钟。
+- 更新前备份 Xray 二进制和配置；更新后先做配置测试，再重启服务；失败时恢复旧二进制/配置并尝试重启旧版本。
+
+注意：自动更新会重启 Xray 服务。如果同一个 Xray 进程承载其他协议/入站，它们也可能短暂中断；脚本不会修改其他协议配置。
+
+## 5. 安装
+
+确认仓库中的脚本文件名为 `vless-reality-auto-install.sh`，在 Debian/Ubuntu VPS 上以 root 执行：
 
 ```bash
 apt-get update && apt-get install -y curl ca-certificates && bash <(curl -fsSL "https://raw.githubusercontent.com/qy3108/vless-reality-auto-install/main/vless-reality-auto-install.sh")
@@ -110,16 +88,20 @@ apt-get update && apt-get install -y curl ca-certificates && bash <(curl -fsSL "
 也可以先下载再执行：
 
 ```bash
-curl -fL "https://raw.githubusercontent.com/qy3108/vless-reality-auto-install/main/vless-reality-auto-install.sh" -o /root/vless-reality-auto-install.sh && bash /root/vless-reality-auto-install.sh
+curl -fL "https://raw.githubusercontent.com/qy3108/vless-reality-auto-install/main/vless-reality-auto-install.sh" -o /root/vless-reality-auto-install.sh
+bash /root/vless-reality-auto-install.sh
 ```
 
-脚本通过 `bash` 执行，不需要 `chmod +x`。执行时会交互询问：
+执行时会依次询问：
 
 1. IPv4 / IPv6 / 双栈。
-2. 本台 VPS 的 CF 连接域名。
-3. REALITY 目标域名 / SNI。
-4. 客户端 UUID 总数（1–100，默认 1）。
-5. 客户端备注前缀。
+2. 本台 VPS 的 CF 二级域名。
+3. Let's Encrypt 通知邮箱（可留空）。
+4. Cloudflare API Token（首次签发时输入，输入不回显）。
+5. 客户端 UUID 总数（1–100，默认 1）。
+6. 客户端备注前缀。
+
+脚本不再让你输入第三方 REALITY 目标站点。自有域名同时用于客户端 SNI、服务端 `serverNames` 和本机网站证书。
 
 ## 6. 文件和服务位置
 
@@ -129,12 +111,18 @@ curl -fL "https://raw.githubusercontent.com/qy3108/vless-reality-auto-install/ma
 | 私钥、UUID、shortId 状态 | `/root/vless-reality/state.json` |
 | 分享链接和二维码 | `/root/vless-reality/share/` |
 | 配置与更新备份 | `/root/vless-reality/backups/` |
+| Nginx 回落配置 | `/etc/nginx/conf.d/vless-reality-fallback.conf` |
+| 回落网站目录 | `/var/www/vless-reality/` |
+
+首次安装会在该目录创建一个简单的默认首页；后续重跑脚本不会覆盖你自定义的 `index.html`。你可以把自己的网站静态文件放入此目录。
+| 证书部署目录 | `/etc/nginx/ssl/vless-reality/<域名>/` |
+| acme.sh 配置及续期任务 | `/root/.acme.sh/` |
 | 防火墙应用脚本 | `/usr/local/sbin/vless-reality-firewall` |
 | 防火墙 systemd 服务 | `vless-reality-firewall.service` |
 | Xray 更新脚本 | `/usr/local/sbin/vless-reality-xray-update` |
 | Xray 更新 timer | `vless-reality-xray-update.timer` |
 
-`state.json`、Xray 配置和分享目录包含私钥或客户端凭据。**不要上传到公开 GitHub，也不要公开分享。**
+`state.json`、Xray 配置、证书私钥、acme.sh 配置和分享目录都包含敏感信息。不要上传到公开 GitHub 或公开分享。
 
 ## 7. 常用管理命令
 
@@ -144,51 +132,46 @@ systemctl status xray --no-pager
 journalctl -u xray -n 100 --no-pager
 
 # Xray 配置检查
-xray run -test -config /usr/local/etc/xray/config.json
+/usr/local/bin/xray run -test -config /usr/local/etc/xray/config.json
 
-# 自动更新 timer 状态
+# Xray 自动更新 timer
 systemctl status vless-reality-xray-update.timer --no-pager
 systemctl list-timers vless-reality-xray-update.timer
+
+# Nginx 回落网站
+systemctl status nginx --no-pager
+nginx -t
+ss -lntp | grep ':8443'
+
+# 本机自检（应能通过证书校验并返回网页）
+curl --resolve '你的域名:8443:127.0.0.1' 'https://你的域名:8443/'
 
 # 防火墙专属链
 iptables -S VLESS_REALITY_IN
 ip6tables -S VLESS_REALITY_IN
 
-# 监听情况（TCP 443；UDP 443 不由本脚本管理）
-ss -lntp | grep ':443'
+# 公网服务监听（不应看到公网 8443 监听）
+ss -lntp | grep -E ':(443|10085|8443)'
 ```
 
-## 8. 安全边界与已知限制
+## 8. 安全边界和限制
 
-- 本脚本只增量管理自己的 Xray 入站和 iptables 专属链，不是完整主机防火墙方案；不会把 INPUT 默认策略改成 DROP，也不会主动关闭其他端口。
-- iptables 规则由本项目自己的 systemd 服务在开机时重新应用；不会保存或覆盖系统中其他服务的全局防火墙规则。
-- 脚本无法替代云厂商安全组规则，也无法判断 SSH 服务是否一定通过 10085 对外提供服务。
-- 如果原 Xray 配置没有出站，脚本会添加 `freedom`，客户端流量直接从 VPS 出口。若原配置已有 outbounds/routing，脚本会保留它们，实际出口由原配置决定。脚本不接入住宅 SOCKS5，也不负责 VPS 到 SOCKS5 落地的转发。
-- REALITY 目标站点是否可用、是否被网络干扰，取决于实际线路和目标站点；脚本不承诺免封或永久可用。
-- 首次运行如果发现 TCP 443 已被占用，会停止，不会杀进程、停止服务或覆盖其他程序。
-- 对旧版安装迁移采取保守策略：若发现旧版同 tag 入站但没有新版 state 文件，会停止并提示备份迁移，不会猜测或重置原凭据。
+- 本脚本不是完整主机防火墙方案；只管理自己的 iptables 链，不关闭其他端口，也不修改 INPUT 默认策略。
+- 不会修改云厂商安全组、sshd 配置或 SSH 端口。
+- 不会开放 TCP 80、不会开放公网 TCP 8443，也不处理 UDP 443。
+- 如果原 Xray 配置没有出站，会添加 `freedom`，客户端流量直接从 VPS 出口；如果已有 outbounds/routing，则保留原配置，实际出口由原配置决定。
+- 不安装 HY2，不配置 SOCKS5 住宅落地，不负责 Xray 上游 SOCKS5 或链式代理。
+- 如果系统已有 Nginx，脚本只增加自己的 `conf.d` 配置，不会删除已有站点；如果本机 8443 已被其他程序占用，会停止并提示，不会杀进程。
+- 如果发现 `/etc/nginx/conf.d/vless-reality-fallback.conf` 已存在但不是本脚本创建，脚本会停止，不覆盖该文件。
+- 如果发现 TCP 443 已由非本脚本管理的服务占用，脚本会停止，不会擅自停止或覆盖其他服务。
+- 若发现旧版同名 Xray 入站但没有本脚本的 `state.json`，脚本会停止，避免猜测或重置旧密钥/UUID。
+- REALITY 不等于保证永远不被识别或封锁；本项目实现的是自有域名 SNI + 自建 TLS 回落网站，实际可用性仍取决于线路、域名解析和服务器状态。
 
-## 9. 项目范围之外
+## 9. 官方资料
 
-本项目不负责：
+- [Xray-core](https://github.com/XTLS/Xray-core)
+- [Xray-install](https://github.com/XTLS/Xray-install)
+- [Xray REALITY 配置文档](https://xtls.github.io/config/transports/reality.html)
+- [acme.sh](https://github.com/acmesh-official/acme.sh)
+- [Cloudflare API Token 权限文档](https://developers.cloudflare.com/fundamentals/api/reference/permissions/)
 
-- 安装或配置住宅 SOCKS5、静态住宅 IP、代理落地服务。
-- 配置 Xray 的 SOCKS5 上游出站或链式代理。
-- 安装 HY2、修改 UDP 443、设置 UDP 端口跳跃。
-- 申请或续期 SSL 证书。
-- 配置 Cloudflare API Token、DNS 自动修改或 Cloudflare 代理。
-- 修改 SSH 端口、sshd 配置或云厂商安全组。
-
-## 10. 官方项目
-
-- Xray-core：<https://github.com/XTLS/Xray-core>
-- Xray-install：<https://github.com/XTLS/Xray-install>
-- Xray REALITY 配置文档：<https://xtls.github.io/config/transports/reality.html>
-
-### REALITY target 的额外安全提醒
-
-Xray 官方文档指出，未通过 REALITY 身份验证的连接会被转发到 `target`。如果目标站点位于某些 CDN（官方文档举例 Cloudflare CDN）后面，服务器可能意外成为到该 CDN 的端口转发点，带来被扫描后产生额外流量的风险。因此应谨慎选择目标站点，不要把“能访问”当成唯一标准；目标站点的证书/SAN、线路可达性和服务端回落行为都需要确认。详见 [Xray REALITY 官方文档](https://xtls.github.io/config/transports/reality.html)。
-
-## 11. 当前版本验证说明
-
-本次发布前进行了 Bash 语法检查、内嵌 Python 代码编译检查、Xray 配置合并逻辑测试（保留原有其他配置、双栈入站创建、重复运行保留并更新已有地址族），以及防火墙和自动更新子脚本语法检查。尚未在真实 VPS 上执行安装、绑定端口、启动 Xray 或验证具体运营商线路；首次部署请先在一台测试 VPS 验证。
