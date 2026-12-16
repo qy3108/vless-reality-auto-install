@@ -3,7 +3,7 @@ set -Eeuo pipefail
 
 # VLESS + REALITY + Vision installer for Debian/Ubuntu systemd VPS.
 # This script manages only its tagged Xray inbounds and its own iptables chains.
-SCRIPT_VERSION="3.0.1"
+SCRIPT_VERSION="3.0.2"
 XRAY_INSTALLER_URL="https://github.com/XTLS/Xray-install/raw/main/install-release.sh"
 XRAY_BIN="/usr/local/bin/xray"
 XRAY_CONFIG="/usr/local/etc/xray/config.json"
@@ -243,8 +243,15 @@ systemctl enable --now nginx.service
 systemctl reload nginx.service
 systemctl is-active --quiet nginx.service || fail 'Nginx 服务未处于 active 状态。'
 
-ACME_DOMAIN_CONF="$ACME_HOME/${CONNECT_DOMAIN}_ecc/${CONNECT_DOMAIN}.conf"
-if [[ -f "$ACME_DOMAIN_CONF" ]] && grep -Fq "Le_Webroot='$NGINX_ROOT'" "$ACME_DOMAIN_CONF"; then
+ACME_DOMAIN_DIR="$ACME_HOME/${CONNECT_DOMAIN}_ecc"
+ACME_DOMAIN_CONF="$ACME_DOMAIN_DIR/${CONNECT_DOMAIN}.conf"
+ACME_DOMAIN_CERT="$ACME_DOMAIN_DIR/fullchain.cer"
+ACME_DOMAIN_KEY="$ACME_DOMAIN_DIR/${CONNECT_DOMAIN}.key"
+# Only renew when a complete ECC certificate exists. A previous failed --issue
+# may have left a domain .conf without producing a certificate; retry issuance
+# in that case instead of incorrectly attempting --renew.
+if [[ -s "$ACME_DOMAIN_CONF" ]] && grep -Fq "Le_Webroot='$NGINX_ROOT'" "$ACME_DOMAIN_CONF" \
+   && [[ -s "$ACME_DOMAIN_CERT" && -s "$ACME_DOMAIN_KEY" ]]; then
   log '发现此域名已有 HTTP-01 webroot 证书配置，检查/续期证书...'
   if "$ACME_BIN" --renew -d "$CONNECT_DOMAIN" --ecc; then
     :
@@ -254,11 +261,11 @@ if [[ -f "$ACME_DOMAIN_CONF" ]] && grep -Fq "Le_Webroot='$NGINX_ROOT'" "$ACME_DO
   fi
 else
   if [[ -f "$ACME_DOMAIN_CONF" ]]; then
-    warn '发现该域名此前使用其他 ACME 验证方式；本次将切换为 HTTP-01 webroot，不再使用 Cloudflare DNS API。'
-    "$ACME_BIN" --issue --force --server letsencrypt --webroot "$NGINX_ROOT" -d "$CONNECT_DOMAIN" --keylength ec-256 || fail '切换到 HTTP-01 签发证书失败；请检查 TCP 80、安全组及域名解析。'
+    warn '发现该域名已有其他或未完成的 ACME 配置；本次将使用 HTTP-01 webroot 重新签发，采用 ECDSA P-384。'
+    "$ACME_BIN" --issue --force --server letsencrypt --webroot "$NGINX_ROOT" -d "$CONNECT_DOMAIN" --keylength ec-384 || fail '切换到 HTTP-01 签发证书失败；请检查 TCP 80、安全组及域名解析。'
   else
-    log '通过 HTTP-01 webroot 签发 ECC 证书（不需要 Cloudflare API Token）...'
-    "$ACME_BIN" --issue --server letsencrypt --webroot "$NGINX_ROOT" -d "$CONNECT_DOMAIN" --keylength ec-256 || fail '证书签发失败；请检查 TCP 80、安全组及域名 A/AAAA 解析。'
+    log '通过 HTTP-01 webroot 签发 ECDSA P-384 证书（不需要 Cloudflare API Token）...'
+    "$ACME_BIN" --issue --server letsencrypt --webroot "$NGINX_ROOT" -d "$CONNECT_DOMAIN" --keylength ec-384 || fail '证书签发失败；请检查 TCP 80、安全组及域名 A/AAAA 解析。'
   fi
 fi
 chmod 700 "$ACME_HOME"
