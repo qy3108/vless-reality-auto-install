@@ -9,6 +9,7 @@ XRAY_BIN="/usr/local/bin/xray"
 XRAY_CONFIG="/usr/local/etc/xray/config.json"
 XRAY_ASSET_DIR="/usr/local/share/xray"
 XRAY_MIN_VERSION="26.9.8"
+REALITY_MIN_CLIENT_VERSION="26.3.27"
 
 STATE_DIR="/root/vless-reality"
 STATE_FILE="${STATE_DIR}/state.json"
@@ -96,6 +97,18 @@ xray_version_line() {
     local output
     output="$("$XRAY_BIN" version 2>&1)" || return 1
     printf '%s' "${output%%$'\n'*}"
+}
+
+prune_backup_dirs() {
+    local pattern="$1" keep="${2:-8}" path
+    local -a old_dirs=()
+    mapfile -t old_dirs < <(
+        find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name "$pattern" \
+            -printf '%T@ %p\n' | sort -nr | awk -v keep="$keep" 'NR > keep { sub(/^[^ ]+ /, ""); print }'
+    )
+    for path in "${old_dirs[@]}"; do
+        [[ "$path" == "$BACKUP_ROOT/"* ]] && rm -rf -- "$path"
+    done
 }
 
 restore_xray_transaction() {
@@ -590,9 +603,9 @@ chmod 600 "$STATE_FILE"
 
 # Merge the managed inbounds, block-cn outbound and China rules into the existing config.
 CONFIG_TMP="$TMP_DIR/config.json"
-python3 - "$XRAY_CONFIG" "$CONFIG_TMP" "$STATE_FILE" "$FAMILY" "$REALITY_TARGET" "$REALITY_SNI" "$TAG4" "$TAG6" <<'PY'
-import copy,json,os,sys
-source,destination,state_path,family,target,sni,tag4,tag6=sys.argv[1:]
+python3 - "$XRAY_CONFIG" "$CONFIG_TMP" "$STATE_FILE" "$FAMILY" "$REALITY_TARGET" "$REALITY_SNI" "$TAG4" "$TAG6" "$REALITY_MIN_CLIENT_VERSION" <<'PY'
+import copy,json,os,re,sys
+source,destination,state_path,family,target,sni,tag4,tag6,default_min_client=sys.argv[1:]
 if os.path.exists(source):
     try: config=json.load(open(source))
     except Exception as exc: raise SystemExit(f'现有 Xray 配置不是合法 JSON，拒绝覆盖：{exc}')
@@ -604,14 +617,28 @@ if not isinstance(config['inbounds'],list): raise SystemExit('现有 inbounds �
 state=json.load(open(state_path))
 clients=[{'id':c['id'],'flow':'xtls-rprx-vision','email':c['email']} for c in state['clients']]
 managed_tags={tag4,tag6}
+def parse_version(value):
+    if not isinstance(value,str):
+        raise SystemExit(f'REALITY minClientVer 必须是 x.y.z 字符串：{value!r}')
+    match=re.fullmatch(r'\s*(\d+)\.(\d+)\.(\d+)\s*',value)
+    if not match:
+        raise SystemExit(f'无法识别现有 REALITY minClientVer：{value!r}')
+    return tuple(map(int,match.groups()))
+
+# Use the current upstream REALITY floor, but never lower a stricter custom
+# minClientVer already present in either managed inbound.
+min_client_tuple=parse_version(default_min_client)
 for inbound in config['inbounds']:
     if isinstance(inbound,dict) and inbound.get('tag') in managed_tags:
         if inbound.get('protocol')!='vless': raise SystemExit(f"tag {inbound.get('tag')} 已存在但不是 VLESS，拒绝覆盖")
-        if inbound.get('streamSettings',{}).get('security')!='reality':
+        stream=inbound.get('streamSettings',{})
+        if stream.get('security')!='reality':
             raise SystemExit(f"tag {inbound.get('tag')} 已存在但不是 REALITY，拒绝覆盖")
+        old_min=stream.get('realitySettings',{}).get('minClientVer')
+        if old_min not in (None,''):
+            min_client_tuple=max(min_client_tuple,parse_version(old_min))
+min_client_version='.'.join(map(str,min_client_tuple))
 
-# Xray 26.7.11+ defaults an omitted minClientVer to 26.3.27.
-# Keep this upstream default; do not set a lower compatibility value such as 1.0.0.
 base={
     'port':443,
     'protocol':'vless',
@@ -624,6 +651,7 @@ base={
             'target':target,
             'serverNames':[sni],
             'privateKey':state['privateKey'],
+            'minClientVer':min_client_version,
             'shortIds':[state['shortId']]
         }
     }
@@ -654,10 +682,12 @@ if routing.get('script'):
 rules=routing.setdefault('rules',[])
 if not isinstance(rules,list): raise SystemExit('现有 routing.rules 不是数组，拒绝修改')
 strategy=routing.get('domainStrategy','AsIs')
-if strategy in (None,'','AsIs'):
-    routing['domainStrategy']='IPIfNonMatch'
-elif strategy not in ('IPIfNonMatch','IPOnDemand'):
+if strategy not in (None,'','AsIs','IPIfNonMatch','IPOnDemand'):
     raise SystemExit(f'不支持当前 routing.domainStrategy：{strategy}')
+# IPIfNonMatch can skip geoip matching when a later existing rule already
+# matches the domain. IPOnDemand resolves the domain when the CN IP rule is
+# reached, before unrelated downstream rules can select another outbound.
+routing['domainStrategy']='IPOnDemand'
 active_tags=[tag for tag in (tag4,tag6) if any(isinstance(item,dict) and item.get('tag')==tag for item in config['inbounds'])]
 if not active_tags: raise SystemExit('没有找到本脚本管理的 VLESS 入站，拒绝添加中国大陆拦截规则')
 
@@ -851,6 +881,14 @@ CURRENT_VERSION="$(version_line)" || {
     exit 1
 }
 printf 'Xray update completed: %s\n' "$CURRENT_VERSION"
+# Prune only after a successful update; retain the latest eight update backups.
+mapfile -t OLD_UPDATE_BACKUPS < <(
+    find "$STATE_DIR/backups" -mindepth 1 -maxdepth 1 -type d -name 'update-*' \
+        -printf '%T@ %p\n' | sort -nr | awk 'NR > 8 { sub(/^[^ ]+ /, ""); print }'
+)
+for old_backup in "${OLD_UPDATE_BACKUPS[@]}"; do
+    [[ "$old_backup" == "$STATE_DIR/backups/"* ]] && rm -rf -- "$old_backup"
+done
 UPD
 chmod 700 "$UPDATE_SCRIPT"
 cat > "$UPDATE_SERVICE" <<EOF
@@ -879,12 +917,21 @@ if ! systemctl restart xray.service || ! systemctl is-active --quiet xray.servic
 fi
 XRAY_FINAL_VERSION="$(xray_version_line)" || fail '无法读取已启动的 Xray 版本。'
 XRAY_TX_COMMITTED=1
+# Prune only after the Xray transaction has committed successfully.
+prune_backup_dirs 'install-*' 8
 
 # Export share links and PNG/terminal QR codes. README.txt is not a client URI.
 python3 - "$STATE_FILE" "$SHARE_DIR" "$REALITY_SNI" "$FAMILY" "${SERVER_IPV4:-}" "${SERVER_IPV6:-}" "$VLESS_PORT" <<'PY'
 import json,os,re,sys,urllib.parse
 state_path,out,sni,family,ip4,ip6,port=sys.argv[1:]
 state=json.load(open(state_path)); os.makedirs(out,mode=0o700,exist_ok=True)
+# Remove only files previously generated by this script, so an old IPv6/IPv4
+# share file is not displayed after changing the selected address family.
+for entry in os.scandir(out):
+    if entry.is_file() and entry.name.endswith((
+        '-IPv4.txt','-IPv6.txt','-IPv4.png','-IPv6.png'
+    )):
+        os.unlink(entry.path)
 readme=[
     'VLESS + REALITY + Vision share bundle',
     'Client address: VPS public IP (not the domain)',
@@ -919,7 +966,7 @@ while IFS= read -r -d '' file; do
         vless://*) ;;
         *) echo "[WARN] 跳过非 VLESS 分享文件：$file" >&2; continue ;;
     esac
-    qrencode -o "${file%.txt}.png" -s 4 -m 2 "$link"
+    qrencode -o "${file%.txt}.png" -s 10 -m 4 -l M "$link"
     chmod 600 "$file" "${file%.txt}.png"
 done
 find "$SHARE_DIR" -maxdepth 1 -type f -exec chmod 600 {} +
@@ -945,8 +992,51 @@ PYHOST
     echo '分享链接：'
     echo "$link"
     echo
-    echo '二维码（小火箭 / v2rayNG / XrayNG；客户端需满足 REALITY 最低版本要求）：'
-    qrencode -t ANSIUTF8 -m 1 "$link"
+    echo '高分辨率终端二维码（小火箭 / v2rayNG / XrayNG）：'
+    if qrencode -t ASCII -m 4 -l M "$link" > "$TMP_DIR/qr-ascii.txt"; then
+        if python3 - "$TMP_DIR/qr-ascii.txt" <<'PYQR'
+from pathlib import Path
+import shutil,sys
+
+rows=Path(sys.argv[1]).read_text(encoding='ascii').splitlines()
+if not rows or len({len(row) for row in rows}) != 1 or len(rows[0]) % 2:
+    raise SystemExit('qrencode ASCII 输出尺寸异常')
+if any(rows[y][x:x+2] not in ('##','  ')
+       for y in range(len(rows)) for x in range(0,len(rows[y]),2)):
+    raise SystemExit('qrencode ASCII 输出包含无法识别的字符')
+
+required=len(rows[0])
+columns=shutil.get_terminal_size((120,40)).columns
+if columns < required:
+    print(
+        f'[WARN] 当前 SSH 终端宽度 {columns} 列，'
+        f'高分辨率二维码需要 {required} 列；请扩大终端窗口。',
+        file=sys.stderr
+    )
+    raise SystemExit(2)
+
+# Each QR module is two terminal columns wide. This compensates for the
+# terminal cell aspect ratio and produces nearly square, high-contrast modules.
+for row in rows:
+    output=[]
+    for x in range(0,len(row),2):
+        if row[x:x+2]=='##':
+            output.append('\033[40m  ')
+        else:
+            output.append('\033[47m  ')
+    sys.stdout.write(''.join(output)+'\033[0m\n')
+PYQR
+        then
+            :
+        else
+            warn '高分辨率终端二维码渲染失败，改用紧凑模式；建议扫描 PNG 文件。'
+            qrencode -t ANSIUTF8 -m 4 -l M "$link" || warn '终端二维码生成失败。'
+        fi
+    else
+        warn 'ASCII 终端二维码生成失败，改用紧凑模式；建议扫描 PNG 文件。'
+        qrencode -t ANSIUTF8 -m 4 -l M "$link" || warn '终端二维码生成失败。'
+    fi
+    echo "PNG 文件：${file%.txt}.png"
     echo
 done
 shopt -u nullglob
@@ -972,9 +1062,9 @@ SSH 防火墙放行：TCP ${SSH_PORT}
 自动更新：vless-reality-xray-update.timer（每周日 04:20，随机延迟）
 防火墙：独立 iptables chain；只处理 TCP ${SSH_PORT}/80/${VLESS_PORT} 和 ICMP Echo Request。
 证书自动续期：acme.sh 日常 cron + Nginx reload hook。
-中国大陆目的地址拦截：本脚本 VLESS 入站的 geosite:cn + geoip:cn。
+中国大陆目的地址拦截：本脚本 VLESS 入站的 geosite:cn + geoip:cn；domainStrategy=IPOnDemand。
 Geo 数据：官方 GeoIP Full / GeoSite Expanded；安装时和每周更新时同步更新。
-REALITY 客户端版本：Xray 26.7.11+ 在 minClientVer 留空时默认要求客户端报告版本 >= 26.3.27；脚本不降低此门槛。
+REALITY 客户端版本：显式设置 minClientVer=${REALITY_MIN_CLIENT_VERSION}；重跑时保留已有更高门槛，不会降低。
 
 重要：需要云安全组放行 TCP 80、TCP ${SSH_PORT} 和 TCP ${VLESS_PORT}。
 TCP 8443 仅监听本机回环地址；UDP 443 完全不处理。
