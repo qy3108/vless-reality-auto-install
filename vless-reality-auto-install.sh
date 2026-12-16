@@ -107,6 +107,13 @@ raise SystemExit(0 if v(sys.argv[1])>=v(sys.argv[2]) else 1)
 PY
 }
 
+xray_version_line() {
+    # Avoid piping Xray through head: with pipefail, Xray may get SIGPIPE.
+    local output
+    output="$("$XRAY_BIN" version 2>&1)" || return $?
+    printf '%s\n' "${output%%$'\n'*}"
+}
+
 check_system() {
     (( EUID == 0 )) || die '请使用 root 运行。'
     [[ -r /etc/os-release ]] || die '无法识别操作系统。'
@@ -248,11 +255,20 @@ restore_xray() {
     [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]] || return 0
     err '恢复安装前的 Xray 文件。'
     systemctl stop xray.service >/dev/null 2>&1 || true
-    for p in "$XRAY_BIN" "$STATE_FILE"; do
-        b="${p##*/}"
-        if [[ -f "$BACKUP_DIR/$b.before" ]]; then install -D -m 0600 "$BACKUP_DIR/$b.before" "$p"
-        elif [[ -f "$BACKUP_DIR/$b.absent" ]]; then rm -f "$p"; fi
-    done
+    # Restore the executable with its original mode and owner. Do not restore
+    # Xray as 0600: that would remove its execute bit and break the service.
+    if [[ -f "$BACKUP_DIR/xray.before" ]]; then
+        install -d "$(dirname "$XRAY_BIN")"
+        cp -a "$BACKUP_DIR/xray.before" "$XRAY_BIN"
+    elif [[ -f "$BACKUP_DIR/xray.absent" ]]; then
+        rm -f "$XRAY_BIN"
+    fi
+
+    if [[ -f "$BACKUP_DIR/state.json.before" ]]; then
+        install -D -o root -g root -m 0600 "$BACKUP_DIR/state.json.before" "$STATE_FILE"
+    elif [[ -f "$BACKUP_DIR/state.json.absent" ]]; then
+        rm -f "$STATE_FILE"
+    fi
     if [[ -f "$BACKUP_DIR/config.json.before" ]]; then
         install -d "$(dirname "$XRAY_CONFIG")"
         cp -a "$BACKUP_DIR/config.json.before" "$XRAY_CONFIG"
@@ -387,7 +403,7 @@ install_xray() {
     [[ -x "$XRAY_BIN" ]] || die 'Xray 安装后未找到二进制文件。'
     systemctl stop xray.service >/dev/null 2>&1 || true
     local version
-    version="$("$XRAY_BIN" version 2>&1 | head -n1)"
+    version="$(xray_version_line)" || die '无法读取 Xray 版本信息。'
     log "当前版本：$version"
     version_at_least "$version" "$XRAY_MIN_VERSION" || die "Xray 版本低于要求 $XRAY_MIN_VERSION。"
     bash "$installer" update-geodata
@@ -606,7 +622,8 @@ curl -fsSL --retry 3 "$URL" -o "$T/install-release.sh"
 chmod 700 "$T/install-release.sh"
 if ! bash "$T/install-release.sh" install --without-geodata --manually-restart-later --no-update-service; then rollback; exit 1; fi
 if ! bash "$T/install-release.sh" update-geodata; then rollback; exit 1; fi
-if ! V="$("$BIN" version 2>&1 | head -n1)"; then rollback; exit 1; fi
+VERSION_OUTPUT="$("$BIN" version 2>&1)" || { rollback; exit 1; }
+V="${VERSION_OUTPUT%%$'\n'*}"
 python3 - "$V" "$MIN" <<'PY' || { rollback; exit 1; }
 import re,sys
 def p(s):
@@ -729,6 +746,8 @@ main() {
     install_updater
     generate_qr
     XRAY_COMMITTED=1
+    local final_xray_version
+    final_xray_version="$(xray_version_line)" || final_xray_version='版本读取失败，请检查 xray version'
     cat <<EOF
 
 ============================================================
@@ -739,7 +758,7 @@ REALITY SNI：${DOMAIN}
 REALITY target：${NGINX_TARGET}
 Nginx TLS 回落：127.0.0.1:8443
 TLS 证书：Let's Encrypt ECDSA P-384
-Xray 版本：$("$XRAY_BIN" version | head -n1)
+Xray 版本：${final_xray_version}
 minClientVer：$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("minClientVer","26.3.27"))' "$STATE_FILE")
 客户端数量：$(python3 -c 'import json,sys;print(len(json.load(open(sys.argv[1]))["clients"]))' "$STATE_FILE")
 二维码数量：$(find "$SHARE_DIR" -maxdepth 1 -type f -name 'client-*.png' | wc -l)
