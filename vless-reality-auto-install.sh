@@ -352,11 +352,11 @@ if [[ ! -x "$XRAY_BIN" ]] || ! systemctl cat xray.service >/dev/null 2>&1; then
 fi
 [[ -x "$XRAY_BIN" ]] || fail 'Xray 安装后未找到 /usr/local/bin/xray。'
 
-XRAY_VERSION_LINE="$("$XRAY_BIN" version | head -n 1)"
+XRAY_VERSION_LINE="$("$XRAY_BIN" version | sed -n '1p')"
 if ! xray_version_at_least "$XRAY_VERSION_LINE" '26.9.8'; then
     log '当前 Xray 低于 26.9.8，升级到当前正式版以保留新版 REALITY 握手要求...'
     bash "$TMP_DIR/install-release.sh" install --no-update-service --manually-restart-later
-    XRAY_VERSION_LINE="$("$XRAY_BIN" version | head -n 1)"
+    XRAY_VERSION_LINE="$("$XRAY_BIN" version | sed -n '1p')"
 fi
 xray_version_at_least "$XRAY_VERSION_LINE" '26.9.8' || fail 'Xray 版本低于 26.9.8 或无法识别；拒绝生成可能放宽 REALITY 握手要求的配置。'
 log "Xray：$XRAY_VERSION_LINE"
@@ -678,7 +678,7 @@ if ! bash "$TMP/install-release.sh" update-geodata; then
     restore_old
     exit 1
 fi
-if ! version_at_least "$("$XRAY_BIN" version | head -n 1)"; then
+if ! version_at_least "$("$XRAY_BIN" version | sed -n '1p')"; then
     echo "Updated Xray is older than 26.9.8 or version is unknown; restoring previous files." >&2
     restore_old
     exit 1
@@ -698,7 +698,7 @@ if ! systemctl restart xray || ! systemctl is-active --quiet xray; then
     restore_old
     exit 1
 fi
-printf 'Xray update completed: %s\n' "$("$XRAY_BIN" version | head -n 1)"
+printf 'Xray update completed: %s\n' "$("$XRAY_BIN" version | sed -n '1p')"
 UPD
 chmod 700 "$UPDATE_SCRIPT"
 cat > "$UPDATE_SERVICE" <<EOF
@@ -811,7 +811,7 @@ cat <<EOF
 ============================================================
  VLESS + REALITY + Vision 配置完成
 ============================================================
-Xray：$($XRAY_BIN version | head -n 1)
+Xray：$($XRAY_BIN version | sed -n '1p')
 服务：$(systemctl is-active xray)
 客户端连接地址：VPS 公网 IP（分享链接仅生成 IP 地址）
 REALITY SNI：${REALITY_SNI}
