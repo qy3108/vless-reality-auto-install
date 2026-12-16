@@ -3,7 +3,7 @@ set -Eeuo pipefail
 
 # VLESS + REALITY + Vision installer for Debian/Ubuntu systemd VPS.
 # This script manages only its tagged Xray inbounds and its own iptables chains.
-SCRIPT_VERSION="3.0.0"
+SCRIPT_VERSION="3.0.1"
 XRAY_INSTALLER_URL="https://github.com/XTLS/Xray-install/raw/main/install-release.sh"
 XRAY_BIN="/usr/local/bin/xray"
 XRAY_CONFIG="/usr/local/etc/xray/config.json"
@@ -17,6 +17,7 @@ UPDATE_SCRIPT="/usr/local/sbin/vless-reality-xray-update"
 UPDATE_SERVICE="/etc/systemd/system/vless-reality-xray-update.service"
 UPDATE_TIMER="/etc/systemd/system/vless-reality-xray-update.timer"
 NGINX_CONF="/etc/nginx/conf.d/vless-reality-fallback.conf"
+ACME_HTTP_CONF="/etc/nginx/conf.d/vless-reality-acme-http.conf"
 NGINX_ROOT="/var/www/vless-reality"
 NGINX_SSL_ROOT="/etc/nginx/ssl/vless-reality"
 ACME_HOME="/root/.acme.sh"
@@ -73,8 +74,8 @@ cat <<EOF
 客户端连接地址：VPS 公网 IP；SNI：你自己的 CF 二级域名
 REALITY target：127.0.0.1:8443（本机 Nginx TLS 网站）
 SSH 防火墙放行：TCP ${SSH_PORT}（不会修改 sshd 配置）
-使用 Cloudflare DNS-01 申请/续期证书；不开放 TCP 80。
-Nginx 只监听 127.0.0.1:8443；不会开放 8443。
+使用 Let’s Encrypt HTTP-01 申请/续期证书；需要开放 TCP 80，不需要 Cloudflare API Token。
+Nginx 的 ACME 验证站点监听 TCP 80；TLS 回落网站只监听 127.0.0.1:8443。
 UDP ${VLESS_PORT} 完全不处理，不检查、不开放、不关闭、不修改。
 仅管理本脚本自己的 Xray inbound tag 和 iptables chain。
 不会配置 SOCKS5 住宅落地或上游代理；Xray 默认 direct 出站。
@@ -133,7 +134,7 @@ cat <<'EOF'
 连接域名同时用于 REALITY 的 SNI 和本机伪装网站证书。
 客户端连接地址将使用 VPS 公网 IP，不使用域名；客户端 SNI 使用上面的 CF 二级域名。
 REALITY 未通过认证的 TLS 请求会回落到本机 Nginx（127.0.0.1:8443）。
-脚本使用 Cloudflare DNS-01 自动申请证书，不需要开放 TCP 80，也不需要橙云代理。
+脚本使用 Let’s Encrypt HTTP-01 自动申请/续期证书：只需让域名 A/AAAA 解析到本机，并开放 TCP 80；不需要 Cloudflare API Token。
 EOF
 REALITY_SNI="$CONNECT_DOMAIN"
 REALITY_TARGET="127.0.0.1:8443"
@@ -187,6 +188,14 @@ fi
 if [[ -e "$NGINX_CONF" ]] && ! grep -q 'Managed by vless-reality-auto-install' "$NGINX_CONF"; then
   fail "$NGINX_CONF 已存在且不是本脚本创建，拒绝覆盖。"
 fi
+if [[ -e "$ACME_HTTP_CONF" ]] && ! grep -q 'Managed by vless-reality-auto-install' "$ACME_HTTP_CONF"; then
+  fail "$ACME_HTTP_CONF 已存在且不是本脚本创建，拒绝覆盖。"
+fi
+TCP80_LISTENERS="$(ss -H -ltnp 2>/dev/null | awk '$4 ~ /:80$/')"
+if [[ -n "$TCP80_LISTENERS" ]] && printf '%s\n' "$TCP80_LISTENERS" | grep -v 'users:(("nginx"' | grep -q .; then
+  printf '%s\n' "$TCP80_LISTENERS" >&2
+  fail 'TCP 80 已被非 Nginx 服务占用。HTTP-01 证书验证需要 Nginx 使用 TCP 80；请先处理端口冲突。'
+fi
 
 if [[ "$NGINX_WAS_INSTALLED" == 0 ]]; then
   log '安装 Nginx（仅用于本机 TLS 回落网站）...'
@@ -200,7 +209,7 @@ fi
 ACME_BIN="$ACME_HOME/acme.sh"
 ACME_EMAIL="$(ask 'Let’s Encrypt 通知邮箱（可留空）' '')"
 if [[ ! -x "$ACME_BIN" ]]; then
-  log '安装 acme.sh（用于 Cloudflare DNS-01 证书签发和自动续期）...'
+  log '安装 acme.sh（使用 HTTP-01，不需要 Cloudflare API Token）...'
   curl -fL --retry 3 --connect-timeout 10 https://get.acme.sh -o "$TMP_DIR/acme-install.sh"
   if [[ -n "$ACME_EMAIL" ]]; then
     bash "$TMP_DIR/acme-install.sh" email="$ACME_EMAIL"
@@ -210,32 +219,48 @@ if [[ ! -x "$ACME_BIN" ]]; then
 fi
 [[ -x "$ACME_BIN" ]] || fail 'acme.sh 安装失败。'
 
+# HTTP-01 validation requires public TCP/80. Serve only ACME challenge files;
+# all other HTTP paths return 404. This keeps automatic renewals working.
+HTTP_LISTEN_LINES=""
+if [[ "$FAMILY" == 1 || "$FAMILY" == 3 ]]; then HTTP_LISTEN_LINES+=$'    listen 0.0.0.0:80;\n'; fi
+if [[ "$FAMILY" == 2 || "$FAMILY" == 3 ]]; then HTTP_LISTEN_LINES+=$'    listen [::]:80;\n'; fi
+install -d -m 755 "$NGINX_ROOT/.well-known/acme-challenge"
+cat > "$ACME_HTTP_CONF" <<NGINXHTTP
+# Managed by vless-reality-auto-install. Do not edit manually.
+server {
+${HTTP_LISTEN_LINES}    server_name ${CONNECT_DOMAIN};
+    location ^~ /.well-known/acme-challenge/ {
+        root ${NGINX_ROOT};
+        default_type text/plain;
+        try_files \$uri =404;
+    }
+    location / { return 404; }
+}
+NGINXHTTP
+chmod 644 "$ACME_HTTP_CONF"
+nginx -t || fail 'Nginx HTTP-01 验证站点配置测试失败。'
+systemctl enable --now nginx.service
+systemctl reload nginx.service
+systemctl is-active --quiet nginx.service || fail 'Nginx 服务未处于 active 状态。'
+
 ACME_DOMAIN_CONF="$ACME_HOME/${CONNECT_DOMAIN}_ecc/${CONNECT_DOMAIN}.conf"
-if [[ -f "$ACME_DOMAIN_CONF" ]]; then
-  log '发现此域名已有 acme.sh ECC 证书配置，检查/续期证书...'
+if [[ -f "$ACME_DOMAIN_CONF" ]] && grep -Fq "Le_Webroot='$NGINX_ROOT'" "$ACME_DOMAIN_CONF"; then
+  log '发现此域名已有 HTTP-01 webroot 证书配置，检查/续期证书...'
   if "$ACME_BIN" --renew -d "$CONNECT_DOMAIN" --ecc; then
     :
   else
     ACME_RENEW_RC=$?
-    # acme.sh exits with code 2 when the valid certificate is not due for renewal.
-    [[ "$ACME_RENEW_RC" -eq 2 ]] || fail '证书续期/检查失败；请检查 Cloudflare Token 权限和 acme.sh 日志。'
+    [[ "$ACME_RENEW_RC" -eq 2 ]] || fail '证书续期失败；请检查 TCP 80、安全组及域名 A/AAAA 解析。'
   fi
 else
-  if [[ ! -f "$STATE_DIR/cloudflare-dns-token-ready" ]]; then
-    printf '\nCloudflare API Token 仅用于 DNS-01 添加/删除临时 TXT 记录。\n'
-    printf '建议权限：Zone / DNS / Edit，并限定到该域名所属 Zone；同时允许 Zone Read。\n'
-    read -r -s -p '请输入 Cloudflare API Token（输入不回显）: ' CF_TOKEN </dev/tty
-    printf '\n'
-    [[ -n "$CF_TOKEN" ]] || fail 'Cloudflare API Token 不能为空。'
-    export CF_Token="$CF_TOKEN"
-    unset CF_TOKEN
+  if [[ -f "$ACME_DOMAIN_CONF" ]]; then
+    warn '发现该域名此前使用其他 ACME 验证方式；本次将切换为 HTTP-01 webroot，不再使用 Cloudflare DNS API。'
+    "$ACME_BIN" --issue --force --server letsencrypt --webroot "$NGINX_ROOT" -d "$CONNECT_DOMAIN" --keylength ec-256 || fail '切换到 HTTP-01 签发证书失败；请检查 TCP 80、安全组及域名解析。'
+  else
+    log '通过 HTTP-01 webroot 签发 ECC 证书（不需要 Cloudflare API Token）...'
+    "$ACME_BIN" --issue --server letsencrypt --webroot "$NGINX_ROOT" -d "$CONNECT_DOMAIN" --keylength ec-256 || fail '证书签发失败；请检查 TCP 80、安全组及域名 A/AAAA 解析。'
   fi
-  log '通过 Cloudflare DNS-01 签发 ECC 证书...'
-  "$ACME_BIN" --issue --server letsencrypt --dns dns_cf -d "$CONNECT_DOMAIN" --keylength ec-256 || fail '证书签发失败；请检查 Token 权限、Zone 范围和 DNS API。'
-  touch "$STATE_DIR/cloudflare-dns-token-ready"
-  chmod 600 "$STATE_DIR/cloudflare-dns-token-ready"
 fi
-unset CF_Token 2>/dev/null || true
 chmod 700 "$ACME_HOME"
 [[ -f "$ACME_HOME/account.conf" ]] && chmod 600 "$ACME_HOME/account.conf"
 find "$ACME_HOME" -maxdepth 2 -type f -name '*.conf' -exec chmod 600 {} + 2>/dev/null || true
@@ -455,6 +480,7 @@ apply_family(){
  fi
  "$bin" -F "$chain"
  "$bin" -A "$chain" -p tcp --dport 10085 -m comment --comment 'vless-reality-ssh-10085' -j ACCEPT
+ "$bin" -A "$chain" -p tcp --dport 80 -m comment --comment 'vless-reality-http-acme-80' -j ACCEPT
  "$bin" -A "$chain" -p tcp --dport 443 -m comment --comment 'vless-reality-tcp-443' -j ACCEPT
  "$bin" -A "$chain" -m comment --comment 'vless-reality-managed-chain-v2' -j RETURN
  "$bin" -C INPUT -j "$chain" 2>/dev/null || "$bin" -I INPUT 1 -j "$chain"
@@ -592,11 +618,11 @@ SSH 防火墙放行：TCP ${SSH_PORT}
 分享链接与二维码：${SHARE_DIR}
 备份：${BACKUP_DIR}
 自动更新：vless-reality-xray-update.timer（每周日 04:20，随机延迟）
-防火墙：独立 iptables chain；只处理 TCP ${SSH_PORT}/${VLESS_PORT} 和 ICMP Echo Request。
+防火墙：独立 iptables chain；只处理 TCP ${SSH_PORT}/80/${VLESS_PORT} 和 ICMP Echo Request。
 证书自动续期：acme.sh 日常 cron + Nginx reload hook。
 
-重要：脚本不开放 TCP 80、TCP 8443 或 UDP 443；8443 仅监听本机回环地址。证书通过 Cloudflare DNS-01 自动签发/续期，不配置 SOCKS5 落地。
-请同时在 VPS 云安全组放行 TCP ${SSH_PORT} 和 TCP ${VLESS_PORT}。
+重要：脚本开放 TCP 80（仅用于 ACME HTTP-01 证书签发/续期，其他 HTTP 路径返回 404）、TCP 443 和 TCP ${SSH_PORT}；TCP 8443 仅监听本机回环地址，UDP 443 完全不处理。证书自动签发/续期不需要 Cloudflare API Token。
+请同时在 VPS 云安全组放行 TCP 80、TCP ${SSH_PORT} 和 TCP ${VLESS_PORT}。
 Xray 默认出站为 VPS direct，尚未配置住宅 SOCKS5 出口。
 ============================================================
 EOF
