@@ -4,13 +4,9 @@
 **架构：** amd64 / arm64  
 **协议：** VLESS + REALITY + Vision，TCP 443
 
-本项目只负责 **VLESS + REALITY + Vision**，不安装或配置 HY2。
+本项目只负责 **VLESS + REALITY + Vision**。
 
-## 版本修正记录
-
-- `3.0.2`：证书密钥由 `ec-256` 改为 `ec-384`，兼容 acme.sh 3.1.8 及后续版本的默认安全策略；同时修复首次签发失败后可能留下域名配置文件、导致再次运行误走 `--renew` 的重试问题。
-
-## 1. 本版本采用的结构：自己的域名 + 自己的网站（self-steal）
+## 1. 采用的结构：自己的域名 + 自己的网站（self-steal）
 
 每台 VPS 使用自己的 Cloudflare 二级域名，例如 `nl01.example.com`。Cloudflare DNS 记录保持 **DNS only（灰云）**，A/AAAA 指向这台 VPS。
 
@@ -71,6 +67,7 @@ Nginx 的公网 TCP 80 只允许访问 ACME 验证路径 `/.well-known/acme-chal
 
 - 使用 XTLS 官方 Xray-install 安装/更新 Xray-core。
 - 自动生成 REALITY X25519 密钥、shortId 和 VLESS UUID。
+- 自动识别 Xray 的新旧 X25519 输出字段（包括 `PrivateKey` 与 `Password (PublicKey)`），正确保存服务端私钥和客户端公钥。
 - 支持 1–100 个客户端账号，每个账号独立 UUID 和备注。
 - 生成客户端 VLESS 分享链接和 PNG 二维码；分享链接的 Address 只使用 VPS IP，SNI 使用自有域名。
 - 只管理 `vless-reality-v4-in` / `vless-reality-v6-in` 两个专属 inbound tag，保留其他 inbound、outbound、routing、log 和其他顶层配置。
