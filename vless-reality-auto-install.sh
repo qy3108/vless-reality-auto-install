@@ -3,7 +3,7 @@ set -Eeuo pipefail
 
 # VLESS + REALITY + Vision installer for Debian/Ubuntu systemd VPS.
 # This script manages only its tagged Xray inbounds and its own iptables chains.
-SCRIPT_VERSION="2.0.0"
+SCRIPT_VERSION="3.0.0"
 XRAY_INSTALLER_URL="https://github.com/XTLS/Xray-install/raw/main/install-release.sh"
 XRAY_BIN="/usr/local/bin/xray"
 XRAY_CONFIG="/usr/local/etc/xray/config.json"
@@ -16,6 +16,10 @@ FW_UNIT="/etc/systemd/system/vless-reality-firewall.service"
 UPDATE_SCRIPT="/usr/local/sbin/vless-reality-xray-update"
 UPDATE_SERVICE="/etc/systemd/system/vless-reality-xray-update.service"
 UPDATE_TIMER="/etc/systemd/system/vless-reality-xray-update.timer"
+NGINX_CONF="/etc/nginx/conf.d/vless-reality-fallback.conf"
+NGINX_ROOT="/var/www/vless-reality"
+NGINX_SSL_ROOT="/etc/nginx/ssl/vless-reality"
+ACME_HOME="/root/.acme.sh"
 SSH_PORT=10085
 VLESS_PORT=443
 FLOW="xtls-rprx-vision"
@@ -66,8 +70,11 @@ cat <<EOF
  VLESS + REALITY + Vision 自动安装 / 增量配置  v${SCRIPT_VERSION}
 ============================================================
 固定参数：TCP ${VLESS_PORT} / VLESS + REALITY + Vision
+客户端连接地址：VPS 公网 IP；SNI：你自己的 CF 二级域名
+REALITY target：127.0.0.1:8443（本机 Nginx TLS 网站）
 SSH 防火墙放行：TCP ${SSH_PORT}（不会修改 sshd 配置）
-不申请证书、不安装 Certbot/Nginx、不开放 TCP 80。
+使用 Cloudflare DNS-01 申请/续期证书；不开放 TCP 80。
+Nginx 只监听 127.0.0.1:8443；不会开放 8443。
 UDP ${VLESS_PORT} 完全不处理，不检查、不开放、不关闭、不修改。
 仅管理本脚本自己的 Xray inbound tag 和 iptables chain。
 不会配置 SOCKS5 住宅落地或上游代理；Xray 默认 direct 出站。
@@ -77,8 +84,11 @@ EOF
 log '安装基础依赖...'
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y curl ca-certificates openssl python3 iproute2 iptables qrencode
+NGINX_WAS_INSTALLED=0
+if command -v nginx >/dev/null 2>&1; then NGINX_WAS_INSTALLED=1; fi
+apt-get install -y curl ca-certificates openssl python3 iproute2 iptables qrencode util-linux cron
 unset DEBIAN_FRONTEND
+systemctl enable --now cron.service
 
 # Discover public addresses.
 SERVER_IPV4="$(curl -4fsS --connect-timeout 5 --max-time 10 https://api.ipify.org 2>/dev/null || true)"
@@ -120,21 +130,13 @@ PY
 )"
 
 cat <<'EOF'
-REALITY 目标站点与连接域名是两回事。
-请输入你选定的真实 TLS 目标域名（不要填写自己的 VPS 子域名）。
-脚本将使用该域名:443 作为 dest，并将同一域名写入 serverNames。
-目标站点应能从 VPS 正常访问 443，且其 TLS 证书覆盖该域名。
+连接域名同时用于 REALITY 的 SNI 和本机伪装网站证书。
+客户端连接地址将使用 VPS 公网 IP，不使用域名；客户端 SNI 使用上面的 CF 二级域名。
+REALITY 未通过认证的 TLS 请求会回落到本机 Nginx（127.0.0.1:8443）。
+脚本使用 Cloudflare DNS-01 自动申请证书，不需要开放 TCP 80，也不需要橙云代理。
 EOF
-REALITY_SNI="$(ask '输入 REALITY 目标域名/SNI（例如 www.example.org）')"
-REALITY_SNI="${REALITY_SNI,,}"; REALITY_SNI="${REALITY_SNI%.}"
-valid_domain "$REALITY_SNI" || fail 'REALITY SNI 域名格式不正确。'
-REALITY_SNI="$(python3 - "$REALITY_SNI" <<'PY'
-import sys
-print(sys.argv[1].encode('idna').decode('ascii').lower())
-PY
-)"
-REALITY_TARGET="${REALITY_SNI}:443"
-[[ "$REALITY_SNI" != "$CONNECT_DOMAIN" ]] || warn '你输入的 REALITY SNI 与 VPS 连接域名相同；请确认这确实是你想使用的真实 TLS 目标站点。'
+REALITY_SNI="$CONNECT_DOMAIN"
+REALITY_TARGET="127.0.0.1:8443"
 
 log '检查自有连接域名的 DNS 指向...'
 python3 - "$CONNECT_DOMAIN" "$FAMILY" "${SERVER_IPV4:-}" "${SERVER_IPV6:-}" <<'PY'
@@ -172,6 +174,132 @@ PYPORT
 fi
 if ss -H -ltn 2>/dev/null | awk '{print $4}' | grep -Eq '(^|\]):10085$|:10085$'; then log '检测到 TCP 10085 正在监听。'; else warn '未检测到 TCP 10085 监听；脚本只放行防火墙，不会更改 SSH 配置。'; fi
 
+
+# Install a private TLS fallback website. It is reachable only through loopback;
+# Xray forwards unauthenticated REALITY handshakes to this local Nginx listener.
+FALLBACK_LISTENERS="$(ss -H -ltnp 2>/dev/null | awk '$4 ~ /:8443$/')"
+if [[ -n "$FALLBACK_LISTENERS" ]]; then
+  if ! printf '%s\n' "$FALLBACK_LISTENERS" | grep -q 'users:(("nginx"' || [[ ! -f "$NGINX_CONF" ]] || ! grep -q 'Managed by vless-reality-auto-install' "$NGINX_CONF"; then
+    printf '%s\n' "$FALLBACK_LISTENERS" >&2
+    fail '本机 TCP 8443 已被其他服务占用；为避免影响现有服务，停止安装。'
+  fi
+fi
+if [[ -e "$NGINX_CONF" ]] && ! grep -q 'Managed by vless-reality-auto-install' "$NGINX_CONF"; then
+  fail "$NGINX_CONF 已存在且不是本脚本创建，拒绝覆盖。"
+fi
+
+if [[ "$NGINX_WAS_INSTALLED" == 0 ]]; then
+  log '安装 Nginx（仅用于本机 TLS 回落网站）...'
+  apt-get install -y nginx
+  # Remove only the package-provided default site on a fresh Nginx installation.
+  # Never remove a pre-existing user site or alter a pre-existing Nginx installation.
+  systemctl disable --now nginx.service >/dev/null 2>&1 || true
+  rm -f /etc/nginx/sites-enabled/default
+fi
+
+ACME_BIN="$ACME_HOME/acme.sh"
+ACME_EMAIL="$(ask 'Let’s Encrypt 通知邮箱（可留空）' '')"
+if [[ ! -x "$ACME_BIN" ]]; then
+  log '安装 acme.sh（用于 Cloudflare DNS-01 证书签发和自动续期）...'
+  curl -fL --retry 3 --connect-timeout 10 https://get.acme.sh -o "$TMP_DIR/acme-install.sh"
+  if [[ -n "$ACME_EMAIL" ]]; then
+    bash "$TMP_DIR/acme-install.sh" email="$ACME_EMAIL"
+  else
+    bash "$TMP_DIR/acme-install.sh"
+  fi
+fi
+[[ -x "$ACME_BIN" ]] || fail 'acme.sh 安装失败。'
+
+ACME_DOMAIN_CONF="$ACME_HOME/${CONNECT_DOMAIN}_ecc/${CONNECT_DOMAIN}.conf"
+if [[ -f "$ACME_DOMAIN_CONF" ]]; then
+  log '发现此域名已有 acme.sh ECC 证书配置，检查/续期证书...'
+  if "$ACME_BIN" --renew -d "$CONNECT_DOMAIN" --ecc; then
+    :
+  else
+    ACME_RENEW_RC=$?
+    # acme.sh exits with code 2 when the valid certificate is not due for renewal.
+    [[ "$ACME_RENEW_RC" -eq 2 ]] || fail '证书续期/检查失败；请检查 Cloudflare Token 权限和 acme.sh 日志。'
+  fi
+else
+  if [[ ! -f "$STATE_DIR/cloudflare-dns-token-ready" ]]; then
+    printf '\nCloudflare API Token 仅用于 DNS-01 添加/删除临时 TXT 记录。\n'
+    printf '建议权限：Zone / DNS / Edit，并限定到该域名所属 Zone；同时允许 Zone Read。\n'
+    read -r -s -p '请输入 Cloudflare API Token（输入不回显）: ' CF_TOKEN </dev/tty
+    printf '\n'
+    [[ -n "$CF_TOKEN" ]] || fail 'Cloudflare API Token 不能为空。'
+    export CF_Token="$CF_TOKEN"
+    unset CF_TOKEN
+  fi
+  log '通过 Cloudflare DNS-01 签发 ECC 证书...'
+  "$ACME_BIN" --issue --server letsencrypt --dns dns_cf -d "$CONNECT_DOMAIN" --keylength ec-256 || fail '证书签发失败；请检查 Token 权限、Zone 范围和 DNS API。'
+  touch "$STATE_DIR/cloudflare-dns-token-ready"
+  chmod 600 "$STATE_DIR/cloudflare-dns-token-ready"
+fi
+unset CF_Token 2>/dev/null || true
+chmod 700 "$ACME_HOME"
+[[ -f "$ACME_HOME/account.conf" ]] && chmod 600 "$ACME_HOME/account.conf"
+find "$ACME_HOME" -maxdepth 2 -type f -name '*.conf' -exec chmod 600 {} + 2>/dev/null || true
+
+CERT_DIR="$NGINX_SSL_ROOT/$CONNECT_DOMAIN"
+install -d -m 700 "$CERT_DIR"
+install -d -m 755 "$NGINX_ROOT"
+"$ACME_BIN" --install-cert -d "$CONNECT_DOMAIN" --ecc \
+  --key-file "$CERT_DIR/privkey.pem" \
+  --fullchain-file "$CERT_DIR/fullchain.pem" || fail '证书部署到 Nginx 目录失败。'
+chmod 600 "$CERT_DIR/privkey.pem"
+chmod 644 "$CERT_DIR/fullchain.pem"
+
+# Create a simple default page only once. Preserve any website content the user
+# has customized on later installer runs.
+if [[ ! -e "$NGINX_ROOT/index.html" ]]; then
+  cat > "$NGINX_ROOT/index.html" <<HTML
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Welcome</title>
+<style>body{font:16px/1.6 system-ui,sans-serif;margin:10vh auto;max-width:720px;padding:0 24px;color:#202124}h1{font-weight:500}p{color:#5f6368}</style></head>
+<body><h1>Welcome</h1><p>The requested site is available.</p></body></html>
+HTML
+  chmod 644 "$NGINX_ROOT/index.html"
+else
+  log '保留现有回落网站首页，不覆盖你可能已经自定义的网页内容。'
+fi
+
+if [[ -f "$NGINX_CONF" ]]; then
+  cp -a "$NGINX_CONF" "$BACKUP_ROOT/nginx-fallback-pre-$(date +%Y%m%d-%H%M%S).conf"
+fi
+cat > "$NGINX_CONF" <<NGINX
+# Managed by vless-reality-auto-install. Do not edit manually.
+# Loopback only: never expose this fallback listener on a public interface.
+server {
+    listen 127.0.0.1:8443 ssl default_server;
+    server_name _;
+    ssl_certificate     ${CERT_DIR}/fullchain.pem;
+    ssl_certificate_key ${CERT_DIR}/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    server_tokens off;
+    access_log off;
+    if (\$ssl_server_name != "${CONNECT_DOMAIN}") { return 444; }
+    root ${NGINX_ROOT};
+    index index.html;
+    location / { try_files \$uri \$uri/ =404; }
+}
+NGINX
+chmod 644 "$NGINX_CONF"
+nginx -t || fail 'Nginx 配置测试失败；请检查 Nginx 现有配置和证书文件。'
+systemctl enable --now nginx.service
+systemctl reload nginx.service
+systemctl is-active --quiet nginx.service || fail 'Nginx 服务未处于 active 状态。'
+# Persist the ACME deploy paths and reload hook for automatic certificate renewal.
+"$ACME_BIN" --install-cert -d "$CONNECT_DOMAIN" --ecc \
+  --key-file "$CERT_DIR/privkey.pem" \
+  --fullchain-file "$CERT_DIR/fullchain.pem" \
+  --reloadcmd 'systemctl reload nginx.service' || fail '设置证书自动部署/续期 reload hook 失败。'
+chmod 600 "$CERT_DIR/privkey.pem"
+chmod 644 "$CERT_DIR/fullchain.pem"
+curl -fsS --connect-timeout 5 --max-time 10 --resolve "${CONNECT_DOMAIN}:8443:127.0.0.1" \
+  "https://${CONNECT_DOMAIN}:8443/" -o /dev/null || fail '本机 TLS 回落网站自检失败（证书/SNI/监听端口）。'
+log "本机 TLS 回落网站正常：127.0.0.1:8443；证书域名：$CONNECT_DOMAIN"
+
+
 # Install Xray if missing. Preserve the existing config before invoking upstream installer.
 if [[ -f "$XRAY_CONFIG" ]]; then
   cp -a "$XRAY_CONFIG" "$BACKUP_ROOT/config-pre-install-$(date +%Y%m%d-%H%M%S).json"
@@ -180,7 +308,7 @@ if [[ ! -x "$XRAY_BIN" ]] || ! systemctl cat xray.service >/dev/null 2>&1; then
   log '安装 / 补齐 Xray-core 与 systemd 服务...'
   curl -fL --retry 3 --connect-timeout 10 "$XRAY_INSTALLER_URL" -o "$TMP_DIR/install-release.sh"
   chmod 700 "$TMP_DIR/install-release.sh"
-  bash "$TMP_DIR/install-release.sh" install --without-geodata
+  bash "$TMP_DIR/install-release.sh" install --without-geodata --no-update-service
 fi
 [[ -x "$XRAY_BIN" ]] || fail 'Xray 安装后未找到 /usr/local/bin/xray。'
 log "Xray：$($XRAY_BIN version | head -n 1)"
@@ -303,8 +431,8 @@ if not cfg.get('outbounds'):
 with open(out,'w') as f: json.dump(cfg,f,ensure_ascii=False,indent=2); f.write('\n')
 PY
 
-BACKUP_DIR="$BACKUP_ROOT/$(date +%Y%m%d-%H%M%S)"
-mkdir -p "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
+BACKUP_DIR="$(mktemp -d "$BACKUP_ROOT/install-$(date +%Y%m%d-%H%M%S)-XXXXXX")"
+chmod 700 "$BACKUP_DIR"
 if [[ -f "$XRAY_CONFIG" ]]; then cp -a "$XRAY_CONFIG" "$BACKUP_DIR/config.json.before"; fi
 log '执行 Xray 配置测试...'
 "$XRAY_BIN" run -test -config "$CONFIG_TMP" || fail 'Xray 配置测试失败；现有配置未替换。'
@@ -363,26 +491,37 @@ XRAY_BIN=/usr/local/bin/xray
 XRAY_CONFIG=/usr/local/etc/xray/config.json
 INSTALLER_URL=https://github.com/XTLS/Xray-install/raw/main/install-release.sh
 STATE_DIR=/root/vless-reality
-BACKUP="$STATE_DIR/backups/update-$(date +%Y%m%d-%H%M%S)"
-mkdir -p "$BACKUP"; chmod 700 "$BACKUP"
-[[ -x "$XRAY_BIN" ]] || exit 1
+exec 9>/run/lock/vless-reality-xray-update.lock
+flock -n 9 || { echo "Another Xray update is already running; skip."; exit 0; }
+BACKUP="$(mktemp -d "$STATE_DIR/backups/update-$(date +%Y%m%d-%H%M%S)-XXXXXX")"
+chmod 700 "$BACKUP"
+[[ -x "$XRAY_BIN" ]] || { echo "Xray binary not found." >&2; exit 1; }
 cp -a "$XRAY_BIN" "$BACKUP/xray.before"
 [[ -f "$XRAY_CONFIG" ]] && cp -a "$XRAY_CONFIG" "$BACKUP/config.json.before"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+restore_old() {
+  cp -a "$BACKUP/xray.before" "$XRAY_BIN"
+  [[ -f "$BACKUP/config.json.before" ]] && cp -a "$BACKUP/config.json.before" "$XRAY_CONFIG"
+  systemctl restart xray || true
+}
 curl -fL --retry 3 --connect-timeout 10 "$INSTALLER_URL" -o "$TMP/install-release.sh"
 chmod 700 "$TMP/install-release.sh"
-if ! bash "$TMP/install-release.sh" install --without-geodata --manually-restart-later; then
- cp -a "$BACKUP/xray.before" "$XRAY_BIN"; systemctl restart xray || true; exit 1
+if ! bash "$TMP/install-release.sh" install --without-geodata --no-update-service --manually-restart-later; then
+  echo "Xray installer failed; restoring previous binary/config." >&2
+  restore_old
+  exit 1
 fi
 if ! "$XRAY_BIN" run -test -config "$XRAY_CONFIG"; then
- cp -a "$BACKUP/xray.before" "$XRAY_BIN"; [[ -f "$BACKUP/config.json.before" ]] && cp -a "$BACKUP/config.json.before" "$XRAY_CONFIG"
- systemctl restart xray || true; exit 1
+  echo "Updated Xray failed config test; restoring previous binary/config." >&2
+  restore_old
+  exit 1
 fi
-if ! systemctl restart xray; then
- cp -a "$BACKUP/xray.before" "$XRAY_BIN"; [[ -f "$BACKUP/config.json.before" ]] && cp -a "$BACKUP/config.json.before" "$XRAY_CONFIG"
- systemctl restart xray || true; exit 1
+if ! systemctl restart xray || ! systemctl is-active --quiet xray; then
+  echo "Updated Xray failed to start; restoring previous binary/config." >&2
+  restore_old
+  exit 1
 fi
-systemctl is-active --quiet xray
+printf 'Xray update completed: %s\n' "$("$XRAY_BIN" version | head -n 1)"
 UPD
 chmod 700 "$UPDATE_SCRIPT"
 cat > "$UPDATE_SERVICE" <<EOF
@@ -418,9 +557,9 @@ python3 - "$STATE_FILE" "$SHARE_DIR" "$CONNECT_DOMAIN" "$REALITY_SNI" "$FAMILY" 
 import json,os,sys,urllib.parse
 state_path,out,domain,sni,fam,ip4,ip6,port=sys.argv[1:]
 x=json.load(open(state_path)); os.makedirs(out,mode=0o700,exist_ok=True)
-readme=['VLESS + REALITY + Vision share bundle',f'Connection domain: {domain}',f'REALITY SNI: {sni}',f'Client count: {len(x["clients"])}','Keep this directory private.']
+readme=['VLESS + REALITY + Vision share bundle', 'Client address: VPS public IP (not the domain)', f'SNI: {sni}', 'Server target: 127.0.0.1:8443 (local Nginx TLS fallback)', f'Client count: {len(x["clients"])}', 'Keep this directory private.']
 for c in x['clients']:
- for label,host in [('Domain',domain)]+([('IPv4',ip4)] if fam in ('1','3') else [])+([('IPv6',ip6)] if fam in ('2','3') else []):
+ for label,host in ([('IPv4',ip4)] if fam in ('1','3') else [])+([('IPv6',ip6)] if fam in ('2','3') else []):
   if not host: continue
   h=f'[{host}]' if ':' in host else host
   q=urllib.parse.urlencode([('encryption','none'),('flow','xtls-rprx-vision'),('security','reality'),('sni',sni),('fp','chrome'),('pbk',x['publicKey']),('sid',x['shortId']),('type','tcp')])
@@ -440,8 +579,11 @@ cat <<EOF
 ============================================================
 Xray：$($XRAY_BIN version | head -n 1)
 服务：$(systemctl is-active xray)
-连接域名：${CONNECT_DOMAIN}
-REALITY SNI / dest：${REALITY_SNI} / ${REALITY_TARGET}
+客户端连接地址：VPS 公网 IP（分享链接仅生成 IP 地址）
+REALITY SNI：${REALITY_SNI}
+REALITY target：${REALITY_TARGET}
+本机 TLS 网站：127.0.0.1:8443（Nginx）
+证书：${CERT_DIR}/fullchain.pem
 监听：TCP ${VLESS_PORT}
 SSH 防火墙放行：TCP ${SSH_PORT}
 客户端账号总数：$(python3 -c 'import json,sys;print(len(json.load(open(sys.argv[1]))["clients"]))' "$STATE_FILE")
@@ -451,8 +593,9 @@ SSH 防火墙放行：TCP ${SSH_PORT}
 备份：${BACKUP_DIR}
 自动更新：vless-reality-xray-update.timer（每周日 04:20，随机延迟）
 防火墙：独立 iptables chain；只处理 TCP ${SSH_PORT}/${VLESS_PORT} 和 ICMP Echo Request。
+证书自动续期：acme.sh 日常 cron + Nginx reload hook。
 
-重要：脚本不会开放 TCP 80 或 UDP 443，不申请证书，不配置 SOCKS5 落地。
+重要：脚本不开放 TCP 80、TCP 8443 或 UDP 443；8443 仅监听本机回环地址。证书通过 Cloudflare DNS-01 自动签发/续期，不配置 SOCKS5 落地。
 请同时在 VPS 云安全组放行 TCP ${SSH_PORT} 和 TCP ${VLESS_PORT}。
 Xray 默认出站为 VPS direct，尚未配置住宅 SOCKS5 出口。
 ============================================================
