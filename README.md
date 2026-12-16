@@ -1,6 +1,6 @@
 # VLESS + REALITY + Vision 自动安装脚本
 
-**版本：** `3.0.0`  
+**版本：** `3.0.1`  
 **系统：** Debian / Ubuntu（systemd）  
 **架构：** amd64 / arm64  
 **协议：** VLESS + REALITY + Vision，TCP 443
@@ -39,14 +39,16 @@
 - 有公网 IPv6 且计划使用 IPv6 时，再配置 AAAA 记录指向 VPS 公网 IPv6。
 - 记录状态设为 **DNS only（灰云）**，不要代理到 Cloudflare CDN。
 
-安装时脚本会要求输入 Cloudflare API Token，以便通过 DNS-01 自动创建和删除 `_acme-challenge` TXT 记录。建议创建仅限本域名 Zone 的最小权限 Token：
+**不需要 Cloudflare API Token。** 证书使用 Let's Encrypt 的 HTTP-01 验证：acme.sh 在本机网站目录临时写入验证文件，Let's Encrypt 通过 `http://你的域名/.well-known/acme-challenge/...` 从公网 TCP 80 读取它。Cloudflare 只负责普通 DNS 解析，脚本不会调用 Cloudflare API，也不会修改你的 A/AAAA 记录或灰云/橙云状态。
 
-- `Zone / DNS / Edit`
-- `Zone / Zone / Read`
+因此需要满足：
 
-脚本不会用 Token 修改 A/AAAA 记录、切换橙云/灰云或调整其他 Cloudflare 设置。Token 不会写进分享链接；acme.sh 会将 DNS API 凭据以明文保存在 root 私有配置文件中，脚本会将 `/root/.acme.sh/` 目录权限设为 `700`、配置文件权限设为 `600`。不要把 `/root/.acme.sh/` 或 `/root/vless-reality/` 上传到公开仓库。
+- 域名 A 记录指向 VPS IPv4；启用 IPv6 时，AAAA 记录指向 VPS IPv6。
+- Cloudflare 记录保持 DNS only（灰云）。
+- VPS 云安全组和系统防火墙放行 TCP 80。
+- TCP 80 没有被 Apache 等其他程序占用；若已有 Nginx，脚本会增加独立的 ACME 验证 server 配置。
 
-证书通过 DNS-01 签发，因此不需要 HTTP-01，不需要开放 TCP 80，也不需要把 TCP 443 临时交给 Certbot。脚本同时安装并启用系统 `cron`，acme.sh 安装每日续期任务；成功续期后自动 reload Nginx。
+Nginx 的公网 TCP 80 只允许访问 ACME 验证路径 `/.well-known/acme-challenge/`，其他 HTTP 路径返回 404。证书自动续期继续使用同一个 webroot；续期后自动 reload Nginx。acme.sh 会安装每日检查任务。
 
 ## 3. 固定端口与防火墙行为
 
@@ -55,12 +57,12 @@
 | `10085` | TCP | SSH | 防火墙放行；不修改 sshd 配置 |
 | `443` | TCP | VLESS + REALITY | 防火墙放行，Xray 监听 |
 | `8443` | TCP | Nginx 本机回落网站 | 仅监听 `127.0.0.1`，不对公网开放 |
-| `80` | TCP | 不使用 | 脚本不开放、不新增监听 |
+| `80` | TCP | Let's Encrypt HTTP-01 证书签发/续期 | 公网监听；只响应 ACME challenge，其余路径返回 404 |
 | `443` | UDP | 不属于本项目 | 完全不检查、不开放、不关闭、不修改 |
 
-脚本使用独立的 iptables / ip6tables 链，只管理 TCP 10085、TCP 443 和 ICMP Echo Request 规则；不清空 INPUT，不修改 INPUT 默认策略，也不保存或覆盖系统全局防火墙规则。IPv6 只阻断 Echo Request，不阻断其他必要 ICMPv6 报文。
+脚本使用独立的 iptables / ip6tables 链，只管理 TCP 10085、TCP 80、TCP 443 和 ICMP Echo Request 规则；不清空 INPUT，不修改 INPUT 默认策略，也不保存或覆盖系统全局防火墙规则。IPv6 只阻断 Echo Request，不阻断其他必要 ICMPv6 报文。
 
-脚本不会修改 SSH 端口或 sshd 配置。运行前必须确认 VPS 的 SSH 服务实际监听 TCP 10085，否则可能造成无法远程登录。云厂商安全组也需要单独放行 TCP 10085 和 TCP 443。
+脚本不会修改 SSH 端口或 sshd 配置。运行前必须确认 VPS 的 SSH 服务实际监听 TCP 10085，否则可能造成无法远程登录。云厂商安全组也需要单独放行 TCP 80、TCP 10085 和 TCP 443。
 
 ## 4. Xray 安装和自动更新
 
@@ -97,9 +99,8 @@ bash /root/vless-reality-auto-install.sh
 1. IPv4 / IPv6 / 双栈。
 2. 本台 VPS 的 CF 二级域名。
 3. Let's Encrypt 通知邮箱（可留空）。
-4. Cloudflare API Token（首次签发时输入，输入不回显）。
-5. 客户端 UUID 总数（1–100，默认 1）。
-6. 客户端备注前缀。
+4. 客户端 UUID 总数（1–100，默认 1）。
+5. 客户端备注前缀。
 
 脚本不再让你输入第三方 REALITY 目标站点。自有域名同时用于客户端 SNI、服务端 `serverNames` 和本机网站证书。
 
@@ -112,6 +113,7 @@ bash /root/vless-reality-auto-install.sh
 | 分享链接和二维码 | `/root/vless-reality/share/` |
 | 配置与更新备份 | `/root/vless-reality/backups/` |
 | Nginx 回落配置 | `/etc/nginx/conf.d/vless-reality-fallback.conf` |
+| Nginx HTTP-01 验证配置 | `/etc/nginx/conf.d/vless-reality-acme-http.conf` |
 | 回落网站目录 | `/var/www/vless-reality/` |
 
 首次安装会在该目录创建一个简单的默认首页；后续重跑脚本不会覆盖你自定义的 `index.html`。你可以把自己的网站静态文件放入此目录。
@@ -138,10 +140,10 @@ journalctl -u xray -n 100 --no-pager
 systemctl status vless-reality-xray-update.timer --no-pager
 systemctl list-timers vless-reality-xray-update.timer
 
-# Nginx 回落网站
+# Nginx 回落网站和 HTTP-01 验证站点
 systemctl status nginx --no-pager
 nginx -t
-ss -lntp | grep ':8443'
+ss -lntp | grep -E ':(80|8443)'
 
 # 本机自检（应能通过证书校验并返回网页）
 curl --resolve '你的域名:8443:127.0.0.1' 'https://你的域名:8443/'
@@ -158,7 +160,7 @@ ss -lntp | grep -E ':(443|10085|8443)'
 
 - 本脚本不是完整主机防火墙方案；只管理自己的 iptables 链，不关闭其他端口，也不修改 INPUT 默认策略。
 - 不会修改云厂商安全组、sshd 配置或 SSH 端口。
-- 不会开放 TCP 80、不会开放公网 TCP 8443，也不处理 UDP 443。
+- TCP 80 对公网开放，只用于 Let's Encrypt HTTP-01 验证；其他路径返回 404。不开放公网 TCP 8443，也不处理 UDP 443。
 - 如果原 Xray 配置没有出站，会添加 `freedom`，客户端流量直接从 VPS 出口；如果已有 outbounds/routing，则保留原配置，实际出口由原配置决定。
 - 不安装 HY2，不配置 SOCKS5 住宅落地，不负责 Xray 上游 SOCKS5 或链式代理。
 - 如果系统已有 Nginx，脚本只增加自己的 `conf.d` 配置，不会删除已有站点；如果本机 8443 已被其他程序占用，会停止并提示，不会杀进程。
@@ -173,5 +175,5 @@ ss -lntp | grep -E ':(443|10085|8443)'
 - [Xray-install](https://github.com/XTLS/Xray-install)
 - [Xray REALITY 配置文档](https://xtls.github.io/config/transports/reality.html)
 - [acme.sh](https://github.com/acmesh-official/acme.sh)
-- [Cloudflare API Token 权限文档](https://developers.cloudflare.com/fundamentals/api/reference/permissions/)
+- [Let's Encrypt Challenge Types（HTTP-01 使用 TCP 80）](https://letsencrypt.org/docs/challenge-types/)
 
