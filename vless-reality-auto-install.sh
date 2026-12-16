@@ -369,7 +369,8 @@ EOF
 }
 
 issue_certificate() {
-    log "为 ${CONNECT_DOMAIN} 申请/续期 Let's Encrypt ECDSA P-384 证书（HTTP-01）。"
+    log "为 ${CONNECT_DOMAIN} 检查/部署 Let's Encrypt ECDSA P-384 证书（HTTP-01）。"
+
     if [[ ! -x "$ACME_BIN" ]]; then
         if [[ -n "$EMAIL" ]]; then
             curl -fsSL --retry 3 https://get.acme.sh | sh -s "email=${EMAIL}"
@@ -378,27 +379,83 @@ issue_certificate() {
         fi
     fi
     [[ -x "$ACME_BIN" ]] || fail 'acme.sh 安装失败。'
+
     "$ACME_BIN" --set-default-ca --server letsencrypt
 
     local acme_domain_dir="${ACME_HOME}/${CONNECT_DOMAIN}_ecc"
-    if [[ -s "${acme_domain_dir}/fullchain.cer" && -s "${acme_domain_dir}/${CONNECT_DOMAIN}.key" ]]; then
-        "$ACME_BIN" --renew -d "$CONNECT_DOMAIN" --ecc
+    local acme_cert="${acme_domain_dir}/fullchain.cer"
+    local acme_key="${acme_domain_dir}/${CONNECT_DOMAIN}.key"
+
+    if [[ -s "$acme_cert" && -s "$acme_key" ]]; then
+        # A valid existing certificate does not need to be renewed during
+        # installation. acme.sh's own scheduled job will renew it when due.
+        # In particular, recent acme.sh versions may return exit code 2 when
+        # --renew is skipped by the CA's ARI renewal window. That is a normal
+        # skip, not an installation failure.
+        if openssl x509 -in "$acme_cert" -noout -checkhost "$CONNECT_DOMAIN" >/dev/null 2>&1 \
+            && openssl x509 -in "$acme_cert" -noout -checkend 0 >/dev/null 2>&1; then
+            log '发现已有且仍有效的 ECDSA 证书；本次不强制续期，直接部署现有证书。'
+        else
+            warn '发现已有证书，但证书已过期或域名不匹配；尝试强制续期。'
+            "$ACME_BIN" --renew -d "$CONNECT_DOMAIN" --ecc --force \
+                || fail '已有证书续期失败。请检查 acme.sh 日志及域名 HTTP-01 验证。'
+        fi
     else
-        "$ACME_BIN" --issue --server letsencrypt --webroot "$NGINX_ROOT" \
-            -d "$CONNECT_DOMAIN" --keylength ec-384
+        if [[ -e "$acme_domain_dir" ]]; then
+            warn '发现不完整的 ECC 证书目录；将尝试按 acme.sh 注册信息重新申请。'
+        fi
+        log '没有找到可用的 ECDSA 证书，开始首次申请...'
+        "$ACME_BIN" --issue \
+            --server letsencrypt \
+            --webroot "$NGINX_ROOT" \
+            -d "$CONNECT_DOMAIN" \
+            --keylength ec-384 \
+            || fail "Let's Encrypt ECDSA P-384 证书申请失败。"
     fi
 
+    [[ -s "$acme_cert" && -s "$acme_key" ]] \
+        || fail 'acme.sh 没有生成预期的 ECDSA fullchain 或私钥文件。'
+
+    openssl x509 -in "$acme_cert" -noout -checkhost "$CONNECT_DOMAIN" \
+        || fail "acme.sh 证书不包含域名 ${CONNECT_DOMAIN}。"
+    openssl x509 -in "$acme_cert" -noout -checkend 0 \
+        || fail 'acme.sh 中的证书已经过期。'
+
+    # Verify that the certificate and private key are a matching pair.
+    local cert_pub key_pub
+    cert_pub="$(openssl x509 -in "$acme_cert" -pubkey -noout \
+        | openssl pkey -pubin -outform DER 2>/dev/null \
+        | sha256sum | awk '{print $1}')"
+    key_pub="$(openssl pkey -in "$acme_key" -pubout -outform DER 2>/dev/null \
+        | sha256sum | awk '{print $1}')"
+    [[ -n "$cert_pub" && "$cert_pub" == "$key_pub" ]] \
+        || fail '证书与私钥不匹配，拒绝部署。'
+
     install -d -m 0700 "$NGINX_SSL_ROOT"
+
+    # Install/deploy the existing or newly issued certificate to Nginx.
+    # acme.sh stores this deployment command for future automatic renewals.
     "$ACME_BIN" --install-cert --ecc -d "$CONNECT_DOMAIN" \
         --key-file "${NGINX_SSL_ROOT}/${CONNECT_DOMAIN}.key" \
         --fullchain-file "${NGINX_SSL_ROOT}/${CONNECT_DOMAIN}.fullchain.pem" \
         --reloadcmd 'systemctl reload nginx.service'
-    [[ -s "${NGINX_SSL_ROOT}/${CONNECT_DOMAIN}.key" && -s "${NGINX_SSL_ROOT}/${CONNECT_DOMAIN}.fullchain.pem" ]] \
-        || fail "Let's Encrypt 证书文件缺失。"
-    chmod 600 "${NGINX_SSL_ROOT}/${CONNECT_DOMAIN}.key"
-    chmod 644 "${NGINX_SSL_ROOT}/${CONNECT_DOMAIN}.fullchain.pem"
-}
 
+    local deployed_cert="${NGINX_SSL_ROOT}/${CONNECT_DOMAIN}.fullchain.pem"
+    local deployed_key="${NGINX_SSL_ROOT}/${CONNECT_DOMAIN}.key"
+
+    [[ -s "$deployed_key" && -s "$deployed_cert" ]] \
+        || fail "Let's Encrypt 证书部署失败，证书或私钥文件缺失。"
+
+    openssl x509 -in "$deployed_cert" -noout -checkhost "$CONNECT_DOMAIN" \
+        || fail '部署到 Nginx 的证书域名不匹配。'
+    openssl x509 -in "$deployed_cert" -noout -checkend 0 \
+        || fail '部署到 Nginx 的证书已过期。'
+
+    chmod 600 "$deployed_key"
+    chmod 644 "$deployed_cert"
+
+    log "Let's Encrypt ECDSA P-384 证书检查及部署成功。"
+}
 create_nginx_tls_config() {
     local cert="${NGINX_SSL_ROOT}/${CONNECT_DOMAIN}.fullchain.pem"
     local key="${NGINX_SSL_ROOT}/${CONNECT_DOMAIN}.key"
