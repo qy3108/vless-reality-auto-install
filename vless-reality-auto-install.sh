@@ -1,1130 +1,941 @@
-
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# ============================================================
-# VLESS + Vision + REALITY 一键安装脚本
-#
-# 1. TCP 443
-# 2. REALITY target: 127.0.0.1:8443 本机 Nginx
-# 3. 自有 CF 二级域名作为 SNI
-# 4. Let's Encrypt ECDSA 证书
-# 5. 最新版 Xray + 每周自动更新及回滚
-# 6. 不降低原有 minClientVer
-# 7. Xray geosite/geoip 回国路由屏蔽
-# 8. iptables + ip6tables + ipset 系统级屏蔽
-# 9. 中国 IPv4/IPv6 IP 列表定期更新
-#
-# 不修改 SSH 端口
-# 不主动开放 UDP 443
-# 不设置防火墙默认策略
-# ============================================================
+# VLESS + Vision + REALITY (self-steal) installer for Debian/Ubuntu + systemd.
+# The REALITY target is this VPS's own Nginx TLS site at 127.0.0.1:8443.
+# Managed Xray inbound tag: one active v4/v6/dual-stack listener at a time.
+# Managed Xray outbound/rules: block-cn + geosite:cn + geoip:cn.
+# UDP/443 is intentionally not touched.
 
-DOMAIN="${DOMAIN:-}"
-EMAIL="${EMAIL:-}"
-SSH_PORT="${SSH_PORT:-22}"
-SERVER_IP="${SERVER_IP:-}"
-
-MIN_CLIENT_VER_DEFAULT="${MIN_CLIENT_VER:-26.3.27}"
-
-XRAY_CONFIG="/usr/local/etc/xray/config.json"
+XRAY_INSTALLER_URL="https://github.com/XTLS/Xray-install/raw/main/install-release.sh"
 XRAY_BIN="/usr/local/bin/xray"
-XRAY_DAT_DIR="/usr/local/share/xray"
+XRAY_CONFIG="/usr/local/etc/xray/config.json"
+XRAY_ASSET_DIR="/usr/local/share/xray"
+XRAY_MIN_VERSION="26.9.8"
+REALITY_MIN_CLIENT_VERSION="26.3.27"
 
-NGINX_CONF="/etc/nginx/conf.d/vless-reality.conf"
-NGINX_HTTP_CONF="/etc/nginx/conf.d/vless-reality-http.conf"
+STATE_DIR="/root/vless-reality"
+STATE_FILE="${STATE_DIR}/state.json"
+SHARE_DIR="${STATE_DIR}/share"
+BACKUP_ROOT="${STATE_DIR}/backups"
 
-STATE_DIR="/etc/vless-reality"
-CLIENT_INFO="/root/vless-reality-client.txt"
+FW_SCRIPT="/usr/local/sbin/vless-reality-firewall"
+FW_UNIT="/etc/systemd/system/vless-reality-firewall.service"
+UPDATE_SCRIPT="/usr/local/sbin/vless-reality-xray-update"
+UPDATE_SERVICE="/etc/systemd/system/vless-reality-xray-update.service"
+UPDATE_TIMER="/etc/systemd/system/vless-reality-xray-update.timer"
 
-REALITY_TARGET="127.0.0.1:8443"
+NGINX_ACME_CONF="/etc/nginx/conf.d/vless-reality-acme-http.conf"
+NGINX_TLS_CONF="/etc/nginx/conf.d/vless-reality-fallback.conf"
+NGINX_ROOT="/var/www/vless-reality"
+NGINX_SSL_ROOT="/etc/nginx/ssl/vless-reality"
+ACME_HOME="/root/.acme.sh"
+ACME_BIN="${ACME_HOME}/acme.sh"
 
-CN_IPV4_URL="https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china.txt"
-CN_IPV6_URL="https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china6.txt"
+SSH_PORT=10085
+VLESS_PORT=443
+NGINX_TARGET="127.0.0.1:8443"
+TAG4="vless-reality-v4-in"
+TAG6="vless-reality-v6-in"
 
-IPV4_LIST="${STATE_DIR}/china_ipv4.txt"
-IPV6_LIST="${STATE_DIR}/china_ipv6.txt"
+TMP_DIR=""
+INSTALLER_FILE=""
+BACKUP_DIR=""
+XRAY_CONFIG_TMP=""
+XRAY_CHANGED=0
+XRAY_COMMITTED=0
+XRAY_WAS_ACTIVE=0
+SERVER_IPV4=""
+SERVER_IPV6=""
+CONNECT_DOMAIN=""
+EMAIL=""
+FAMILY=""
 
-log() {
-    echo -e "\033[1;32m[INFO]\033[0m $*"
+log()  { printf '\033[32m[INFO]\033[0m %s
+' "$*"; }
+warn() { printf '\033[33m[WARN]\033[0m %s
+' "$*" >&2; }
+err()  { printf '\033[31m[ERROR]\033[0m %s
+' "$*" >&2; }
+fail() { err "$*"; exit 1; }
+
+cleanup() {
+    [[ -z "$TMP_DIR" ]] || rm -rf "$TMP_DIR"
 }
 
-warn() {
-    echo -e "\033[1;33m[WARN]\033[0m $*"
-}
-
-err() {
-    echo -e "\033[1;31m[ERR ]\033[0m $*" >&2
-}
-
-die() {
-    err "$*"
-    exit 1
-}
-
-# ------------------------------------------------------------
-# 1. Root 检查及交互输入
-# ------------------------------------------------------------
-
-[[ "$EUID" -eq 0 ]] || die "请使用 root 运行"
-
-if [[ -z "$DOMAIN" ]]; then
-    read -rp "请输入你的 CF 二级域名（灰云 A 记录指向 VPS IP）: " DOMAIN
-fi
-
-if [[ -z "$EMAIL" ]]; then
-    read -rp "请输入 Let's Encrypt 邮箱: " EMAIL
-fi
-
-[[ -n "$DOMAIN" && -n "$EMAIL" ]] || die "DOMAIN 和 EMAIL 不能为空"
-
-DOMAIN="${DOMAIN,,}"
-
-if [[ ! "$DOMAIN" =~ ^([a-z0-9-]+\.)+[a-z]{2,}$ ]]; then
-    die "域名格式不正确"
-fi
-
-if [[ -z "$SERVER_IP" ]]; then
-    SERVER_IP="$(curl -4 -fsS --max-time 10 https://api.ipify.org 2>/dev/null || true)"
-fi
-
-log "域名：$DOMAIN"
-log "邮箱：$EMAIL"
-log "SSH 端口：$SSH_PORT"
-log "VPS 公网 IP：${SERVER_IP:-未获取}"
-log "REALITY target：$REALITY_TARGET"
-
-# 必须在交互输入 DOMAIN 后设置目录
-WEBROOT="/var/www/${DOMAIN}"
-CERT_DIR="/etc/nginx/ssl/${DOMAIN}"
-
-# ------------------------------------------------------------
-# 2. 安装系统依赖
-# ------------------------------------------------------------
-
-log "安装系统依赖..."
-
-if command -v apt-get >/dev/null 2>&1; then
-
-    export DEBIAN_FRONTEND=noninteractive
-
-    apt-get update
-
-    apt-get install -y \
-        curl \
-        jq \
-        openssl \
-        nginx \
-        ipset \
-        iptables \
-        iproute2 \
-        uuid-runtime \
-        ca-certificates \
-        socat \
-        cron \
-        dnsutils \
-        util-linux
-
-elif command -v dnf >/dev/null 2>&1; then
-
-    dnf install -y \
-        curl \
-        jq \
-        openssl \
-        nginx \
-        ipset \
-        iptables \
-        iproute \
-        util-linux \
-        ca-certificates \
-        socat \
-        cronie \
-        bind-utils
-
-    systemctl enable --now crond
-
-elif command -v yum >/dev/null 2>&1; then
-
-    yum install -y \
-        curl \
-        jq \
-        openssl \
-        nginx \
-        ipset \
-        iptables \
-        iproute \
-        util-linux \
-        ca-certificates \
-        socat \
-        cronie \
-        bind-utils
-
-    systemctl enable --now crond
-
-else
-    die "未识别的包管理器"
-fi
-
-command -v iptables >/dev/null || die "缺少 iptables"
-command -v ip6tables >/dev/null || die "缺少 ip6tables"
-command -v ipset >/dev/null || die "缺少 ipset"
-
-mkdir -p "$STATE_DIR"
-
-# ------------------------------------------------------------
-# 3. 备份原有配置
-# ------------------------------------------------------------
-
-BACKUP_DIR="/root/vless-reality-backup-$(date +%Y%m%d-%H%M%S)"
-
-mkdir -p "$BACKUP_DIR"
-
-for FILE in \
-    "$XRAY_CONFIG" \
-    "$NGINX_CONF" \
-    "$NGINX_HTTP_CONF"
-do
-    if [[ -f "$FILE" ]]; then
-        mkdir -p "$BACKUP_DIR$(dirname "$FILE")"
-        cp -a "$FILE" "$BACKUP_DIR$FILE"
+on_exit() {
+    local rc=$?
+    trap - EXIT
+    if [[ "$rc" -ne 0 && "$XRAY_CHANGED" -eq 1 && "$XRAY_COMMITTED" -eq 0 ]]; then
+        restore_xray_state || true
     fi
-done
+    cleanup
+    exit "$rc"
+}
+trap on_exit EXIT
 
-log "配置备份目录：$BACKUP_DIR"
+ask() {
+    local prompt="$1" default="${2:-}" answer
+    if [[ -n "$default" ]]; then
+        read -r -p "$prompt [$default]: " answer </dev/tty
+        printf '%s' "${answer:-$default}"
+    else
+        read -r -p "$prompt: " answer </dev/tty
+        printf '%s' "$answer"
+    fi
+}
 
-# ------------------------------------------------------------
-# 4. 创建网站及证书目录
-# ------------------------------------------------------------
+valid_domain() {
+    python3 - "$1" <<'PYCODE'
+import re, sys
+value = sys.argv[1].strip().rstrip('.')
+if not value or len(value) > 253:
+    raise SystemExit(1)
+try:
+    value = value.encode('idna').decode('ascii')
+except Exception:
+    raise SystemExit(1)
+label = re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$')
+if len(value.split('.')) < 2 or any(not label.fullmatch(x) for x in value.split('.')):
+    raise SystemExit(1)
+PYCODE
+}
 
-mkdir -p "$WEBROOT/.well-known/acme-challenge"
-mkdir -p "$CERT_DIR"
+valid_ip() {
+    python3 - "$1" "$2" <<'PYCODE'
+import ipaddress, sys
+try:
+    address = ipaddress.ip_address(sys.argv[1])
+except ValueError:
+    raise SystemExit(1)
+if address.version != int(sys.argv[2]) or not address.is_global:
+    raise SystemExit(1)
+PYCODE
+}
 
-chmod 755 "$WEBROOT"
-chmod 755 "$WEBROOT/.well-known"
-chmod 755 "$WEBROOT/.well-known/acme-challenge"
+version_at_least() {
+    python3 - "$1" "$2" <<'PYCODE'
+import re, sys
 
-# ------------------------------------------------------------
-# 5. Nginx 临时 HTTP 配置
-# ------------------------------------------------------------
+def parse(value):
+    m = re.search(r'(\d+)\.(\d+)\.(\d+)', value)
+    if not m:
+        raise ValueError(value)
+    return tuple(map(int, m.groups()))
+try:
+    current, required = parse(sys.argv[1]), parse(sys.argv[2])
+except ValueError:
+    print('无法识别 Xray 版本：' + sys.argv[1], file=sys.stderr)
+    raise SystemExit(2)
+raise SystemExit(0 if current >= required else 1)
+PYCODE
+}
 
-log "配置 Nginx HTTP 站点..."
+xray_version_line() {
+    local output
+    output="$("$XRAY_BIN" version 2>&1)" || return 1
+    printf '%s' "${output%%$'
+'*}"
+}
 
-cat > "$NGINX_HTTP_CONF" <<EOF
-server {
-    listen 80;
+check_root_os() {
+    [[ "$EUID" -eq 0 ]] || fail '请使用 root 运行。'
+    [[ -r /etc/os-release ]] || fail '无法识别操作系统。'
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    [[ "${ID:-}" == debian || "${ID:-}" == ubuntu || "${ID_LIKE:-}" == *debian* ]] \
+        || fail '仅支持 Debian / Ubuntu 系列系统。'
+    command -v systemctl >/dev/null 2>&1 || fail '系统未检测到 systemd。'
+}
+
+install_dependencies() {
+    log '安装系统依赖（不会安装或配置 HY2 / SOCKS5）。'
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y curl ca-certificates openssl python3 iproute2 iptables nginx qrencode socat
+    unset DEBIAN_FRONTEND
+}
+
+detect_public_ips() {
+    SERVER_IPV4="$(curl -4fsS --connect-timeout 5 --max-time 10 https://api.ipify.org 2>/dev/null || true)"
+    SERVER_IPV6="$(curl -6fsS --connect-timeout 5 --max-time 10 https://api64.ipify.org 2>/dev/null || true)"
+    [[ -n "$SERVER_IPV4" ]] && valid_ip "$SERVER_IPV4" 4 || SERVER_IPV4=""
+    [[ -n "$SERVER_IPV6" ]] && valid_ip "$SERVER_IPV6" 6 || SERVER_IPV6=""
+    [[ -n "$SERVER_IPV4" || -n "$SERVER_IPV6" ]] || fail '未检测到 VPS 公网 IPv4 或 IPv6。'
+    [[ -n "$SERVER_IPV4" ]] && log "检测到公网 IPv4：$SERVER_IPV4" || warn '未检测到公网 IPv4。'
+    [[ -n "$SERVER_IPV6" ]] && log "检测到公网 IPv6：$SERVER_IPV6" || warn '未检测到公网 IPv6。'
+}
+
+collect_inputs() {
+    local default_family=3
+    [[ -n "$SERVER_IPV4" && -z "$SERVER_IPV6" ]] && default_family=1
+    [[ -z "$SERVER_IPV4" && -n "$SERVER_IPV6" ]] && default_family=2
+
+    cat <<'EOF'
+
+选择本次配置的监听地址族：
+  1) IPv4
+  2) IPv6
+  3) IPv4 + IPv6 双栈
+
+EOF
+    FAMILY="$(ask '选择 1/2/3' "$default_family")"
+    case "$FAMILY" in 1|2|3) ;; *) fail '只能选择 1、2 或 3。' ;; esac
+
+    if [[ "$FAMILY" == 1 || "$FAMILY" == 3 ]]; then
+        [[ -n "$SERVER_IPV4" ]] || fail '当前 VPS 没有检测到公网 IPv4。'
+        SERVER_IPV4="$(ask '确认 VPS 公网 IPv4' "$SERVER_IPV4")"
+        valid_ip "$SERVER_IPV4" 4 || fail 'IPv4 地址无效。'
+    else
+        SERVER_IPV4=""
+    fi
+
+    if [[ "$FAMILY" == 2 || "$FAMILY" == 3 ]]; then
+        [[ -n "$SERVER_IPV6" ]] || fail '当前 VPS 没有检测到公网 IPv6。'
+        SERVER_IPV6="$(ask '确认 VPS 公网 IPv6' "$SERVER_IPV6")"
+        valid_ip "$SERVER_IPV6" 6 || fail 'IPv6 地址无效。'
+    else
+        SERVER_IPV6=""
+    fi
+
+    cat <<'EOF'
+
+请输入你自己的 Cloudflare 二级域名，例如 node.example.com。
+Cloudflare DNS 必须使用 DNS only（灰云），A/AAAA 指向本台 VPS。
+这个域名同时用作 REALITY 的 SNI / serverNames，以及 Nginx TLS 证书域名。
+REALITY target 固定为本机 Nginx：127.0.0.1:8443，不需要第三方伪装域名。
+
+EOF
+    CONNECT_DOMAIN="$(ask '输入自己的 CF 二级域名/SNI')"
+    CONNECT_DOMAIN="${CONNECT_DOMAIN,,}"
+    CONNECT_DOMAIN="${CONNECT_DOMAIN%.}"
+    valid_domain "$CONNECT_DOMAIN" || fail '域名格式不正确。'
+    CONNECT_DOMAIN="$(python3 - "$CONNECT_DOMAIN" <<'PYCODE'
+import sys
+print(sys.argv[1].encode('idna').decode('ascii').lower())
+PYCODE
+)"
+
+    EMAIL="$(ask '证书到期通知邮箱（可留空）' '')"
+    if [[ -n "$EMAIL" && ! "$EMAIL" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]]; then
+        fail '邮箱格式不正确。'
+    fi
+}
+
+verify_dns() {
+    log '检查域名 DNS 是否直接解析到本 VPS（灰云检查）。'
+    python3 - "$CONNECT_DOMAIN" "$FAMILY" "${SERVER_IPV4:-}" "${SERVER_IPV6:-}" <<'PYCODE' || fail 'DNS 检查未通过。请确认 Cloudflare 为 DNS only（灰云），并且 A/AAAA 指向当前 VPS。'
+import socket, sys
+name, family, ip4, ip6 = sys.argv[1:]
+
+def resolve(af):
+    try:
+        return sorted({item[4][0].split('%')[0] for item in socket.getaddrinfo(name, None, af, socket.SOCK_STREAM)})
+    except OSError:
+        return []
+
+a = resolve(socket.AF_INET)
+aaaa = resolve(socket.AF_INET6)
+print('A    : ' + (', '.join(a) if a else '无'))
+print('AAAA : ' + (', '.join(aaaa) if aaaa else '无'))
+errors = []
+if family in ('1', '3') and (ip4 not in a or set(a) != {ip4}):
+    errors.append('A 记录必须只解析到当前 VPS IPv4（请移除其他 A 地址）')
+if family in ('2', '3') and (ip6 not in aaaa or set(aaaa) != {ip6}):
+    errors.append('AAAA 记录必须只解析到当前 VPS IPv6（请移除其他 AAAA 地址）')
+if family == '1' and aaaa:
+    errors.append('IPv4-only 模式检测到 AAAA 记录；请删除 AAAA 或改用双栈')
+if family == '2' and a:
+    errors.append('IPv6-only 模式检测到 A 记录；请删除 A 或改用双栈')
+if errors:
+    print('；'.join(errors), file=sys.stderr)
+    raise SystemExit(1)
+PYCODE
+}
+
+managed_tag_exists() {
+    [[ -s "$XRAY_CONFIG" ]] || return 1
+    python3 - "$XRAY_CONFIG" "$TAG4" "$TAG6" <<'PYCODE'
+import json, sys
+try:
+    cfg = json.load(open(sys.argv[1], encoding='utf-8'))
+except Exception:
+    raise SystemExit(1)
+raise SystemExit(0 if any(isinstance(x, dict) and x.get('tag') in sys.argv[2:] for x in cfg.get('inbounds', [])) else 1)
+PYCODE
+}
+
+check_tcp_port() {
+    local port="$1" allowed_process="$2" label="$3" listeners
+    listeners="$(ss -H -ltnp 2>/dev/null | awk -v p=":${port}" '$4 ~ (p "$")')"
+    [[ -n "$listeners" ]] || return 0
+    if [[ "$allowed_process" == "xray" ]]; then
+        printf '%s
+' "$listeners" | grep -q 'xray' || {
+            printf '%s
+' "$listeners" >&2
+            fail "TCP ${port} 已被非 Xray 服务占用（${label}）；为避免覆盖现有服务，停止。"
+        }
+        managed_tag_exists || fail "TCP ${port} 虽由 Xray 监听，但没有发现本项目的入站 tag；为避免覆盖，停止。"
+        if [[ "$port" == 443 ]]; then
+            python3 - "$XRAY_CONFIG" "$TAG4" "$TAG6" <<'PYPORT' || fail 'Xray 的 TCP 443 还存在非本项目入站；为避免端口冲突，停止。'
+import json, sys
+cfg = json.load(open(sys.argv[1], encoding='utf-8'))
+tags = set(sys.argv[2:])
+for inbound in cfg.get('inbounds', []):
+    if not isinstance(inbound, dict):
+        continue
+    try:
+        port = int(inbound.get('port', -1))
+    except (TypeError, ValueError):
+        continue
+    if port == 443 and inbound.get('tag') not in tags:
+        raise SystemExit(1)
+PYPORT
+        fi
+    elif [[ "$allowed_process" == "nginx" ]]; then
+        printf '%s
+' "$listeners" | grep -q 'nginx' || {
+            printf '%s
+' "$listeners" >&2
+            fail "TCP ${port} 已被非 Nginx 服务占用（${label}）；为避免覆盖现有服务，停止。"
+        }
+    fi
+}
+
+check_ports() {
+    check_tcp_port 80 nginx "Let's Encrypt HTTP-01"
+    check_tcp_port 443 xray 'VLESS + REALITY'
+    local listeners8443
+    listeners8443="$(ss -H -ltnp 2>/dev/null | awk '$4 ~ /:8443$/')"
+    if [[ -n "$listeners8443" ]]; then
+        printf '%s
+' "$listeners8443" | grep -q 'nginx' \
+            || { printf '%s
+' "$listeners8443" >&2; fail 'TCP 8443 已被非 Nginx 服务占用。'; }
+        [[ -f "$NGINX_TLS_CONF" ]] || fail 'TCP 8443 已由 Nginx 监听，但不是本项目现有配置；为避免覆盖，停止。'
+    fi
+    if ss -H -ltn 2>/dev/null | awk '{print $4}' | grep -q ':10085$'; then
+        log '检测到 TCP 10085 正在监听。'
+    else
+        warn '未检测到 TCP 10085 监听；脚本只放行防火墙，不会修改 sshd 配置。请确认 SSH 实际端口。'
+    fi
+}
+
+create_nginx_http_config() {
+    local candidate listen_block
+    case "$FAMILY" in
+        1) listen_block=$'    listen 0.0.0.0:80;
+' ;;
+        2) listen_block=$'    listen [::]:80;
+' ;;
+        3) listen_block=$'    listen 0.0.0.0:80;
     listen [::]:80;
+' ;;
+        *) fail '内部错误：未选择有效的地址族。' ;;
+    esac
+    while IFS= read -r -d '' candidate; do
+        [[ "$candidate" == "$NGINX_ACME_CONF" || "$candidate" == "$NGINX_TLS_CONF" ]] && continue
+        if grep -Fq "$CONNECT_DOMAIN" "$candidate"; then
+            fail "其他 Nginx 配置文件可能已经使用域名 ${CONNECT_DOMAIN}：${candidate}。请先检查冲突，脚本不会覆盖它。"
+        fi
+    done < <(find -L /etc/nginx -type f \( -name '*.conf' -o -path '*/sites-enabled/*' \) -print0 2>/dev/null)
+    install -d -m 0755 "$NGINX_ROOT/.well-known/acme-challenge"
+    cat > "$NGINX_ACME_CONF" <<EOF
+# Managed by vless-reality-auto-install.sh. HTTP-01 only.
+server {
+${listen_block}    server_name ${CONNECT_DOMAIN};
 
-    server_name ${DOMAIN};
-
-    root ${WEBROOT};
-
-    location /.well-known/acme-challenge/ {
-        root ${WEBROOT};
+    location ^~ /.well-known/acme-challenge/ {
+        root ${NGINX_ROOT};
+        default_type text/plain;
         try_files \$uri =404;
     }
 
     location / {
-        return 301 https://\$host\$request_uri;
+        return 404;
     }
 }
 EOF
+    nginx -t || fail 'Nginx HTTP-01 配置测试失败。请检查现有 Nginx 配置。'
+    systemctl enable --now nginx.service
+    systemctl reload nginx.service
+}
 
-nginx -t || die "Nginx 临时配置测试失败"
+issue_certificate() {
+    log "为 ${CONNECT_DOMAIN} 申请/续期 Let's Encrypt ECDSA P-384 证书（HTTP-01）。"
+    if [[ ! -x "$ACME_BIN" ]]; then
+        if [[ -n "$EMAIL" ]]; then
+            curl -fsSL --retry 3 https://get.acme.sh | sh -s "email=${EMAIL}"
+        else
+            curl -fsSL --retry 3 https://get.acme.sh | sh
+        fi
+    fi
+    [[ -x "$ACME_BIN" ]] || fail 'acme.sh 安装失败。'
+    "$ACME_BIN" --set-default-ca --server letsencrypt
 
-systemctl enable --now nginx
-systemctl reload nginx
+    local acme_domain_dir="${ACME_HOME}/${CONNECT_DOMAIN}_ecc"
+    if [[ -s "${acme_domain_dir}/fullchain.cer" && -s "${acme_domain_dir}/${CONNECT_DOMAIN}.key" ]]; then
+        "$ACME_BIN" --renew -d "$CONNECT_DOMAIN" --ecc
+    else
+        "$ACME_BIN" --issue --server letsencrypt --webroot "$NGINX_ROOT" \
+            -d "$CONNECT_DOMAIN" --keylength ec-384
+    fi
 
-# ------------------------------------------------------------
-# 6. 安装 acme.sh
-# ------------------------------------------------------------
+    install -d -m 0700 "$NGINX_SSL_ROOT"
+    "$ACME_BIN" --install-cert --ecc -d "$CONNECT_DOMAIN" \
+        --key-file "${NGINX_SSL_ROOT}/${CONNECT_DOMAIN}.key" \
+        --fullchain-file "${NGINX_SSL_ROOT}/${CONNECT_DOMAIN}.fullchain.pem" \
+        --reloadcmd 'systemctl reload nginx.service'
+    [[ -s "${NGINX_SSL_ROOT}/${CONNECT_DOMAIN}.key" && -s "${NGINX_SSL_ROOT}/${CONNECT_DOMAIN}.fullchain.pem" ]] \
+        || fail "Let's Encrypt 证书文件缺失。"
+    chmod 600 "${NGINX_SSL_ROOT}/${CONNECT_DOMAIN}.key"
+    chmod 644 "${NGINX_SSL_ROOT}/${CONNECT_DOMAIN}.fullchain.pem"
+}
 
-log "安装或检查 acme.sh..."
+create_nginx_tls_config() {
+    local cert="${NGINX_SSL_ROOT}/${CONNECT_DOMAIN}.fullchain.pem"
+    local key="${NGINX_SSL_ROOT}/${CONNECT_DOMAIN}.key"
+    cat > "$NGINX_TLS_CONF" <<EOF
+# Managed by vless-reality-auto-install.sh. REALITY self-steal target.
+# Reject TLS handshakes with an unexpected SNI on the loopback-only target.
+server {
+    listen 127.0.0.1:8443 ssl default_server;
+    server_name _;
+    ssl_reject_handshake on;
+}
 
-ACME_SH="/root/.acme.sh/acme.sh"
-
-if [[ ! -x "$ACME_SH" ]]; then
-
-    curl -fsSL https://get.acme.sh | sh -s "email=${EMAIL}"
-
-fi
-
-[[ -x "$ACME_SH" ]] || die "acme.sh 安装失败"
-
-"$ACME_SH" --set-default-ca --server letsencrypt
-
-# ------------------------------------------------------------
-# 7. 申请 Let's Encrypt ECDSA 证书
-# ------------------------------------------------------------
-
-log "申请 Let's Encrypt ECDSA 证书..."
-
-"$ACME_SH" \
-    --issue \
-    -d "$DOMAIN" \
-    --webroot "$WEBROOT" \
-    --keylength ec-384
-
-log "安装证书..."
-
-"$ACME_SH" \
-    --install-cert \
-    -d "$DOMAIN" \
-    --ecc \
-    --fullchain-file "${CERT_DIR}/fullchain.pem" \
-    --key-file "${CERT_DIR}/privkey.pem" \
-    --reloadcmd "systemctl reload nginx"
-
-[[ -s "${CERT_DIR}/fullchain.pem" ]] || die "证书文件不存在"
-[[ -s "${CERT_DIR}/privkey.pem" ]] || die "证书私钥不存在"
-
-openssl x509 \
-    -in "${CERT_DIR}/fullchain.pem" \
-    -noout -dates
-
-# ------------------------------------------------------------
-# 8. Nginx 最终配置
-# ------------------------------------------------------------
-
-log "配置本机 Nginx 伪装网站..."
-
-cat > "$NGINX_CONF" <<EOF
 server {
     listen 127.0.0.1:8443 ssl;
+    server_name ${CONNECT_DOMAIN};
 
-    server_name ${DOMAIN};
-
-    ssl_certificate ${CERT_DIR}/fullchain.pem;
-    ssl_certificate_key ${CERT_DIR}/privkey.pem;
-
+    ssl_certificate ${cert};
+    ssl_certificate_key ${key};
     ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ecdh_curve secp384r1;
+    ssl_session_cache shared:VlessRealityTLS:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
 
-    ssl_session_cache shared:SSL:10m;
-    ssl_session_timeout 10m;
-
-    root ${WEBROOT};
+    root ${NGINX_ROOT};
     index index.html;
-
     location / {
         try_files \$uri \$uri/ =404;
     }
 }
 EOF
-
-cat > "${WEBROOT}/index.html" <<EOF
-<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>${DOMAIN}</title>
-</head>
-<body>
-    <h1>${DOMAIN}</h1>
-    <p>This is a personal website.</p>
-</body>
-</html>
+    if [[ ! -s "${NGINX_ROOT}/index.html" ]]; then
+        cat > "${NGINX_ROOT}/index.html" <<EOF
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Welcome</title></head>
+<body><main><h1>Welcome</h1><p>The site is running normally.</p></main></body></html>
 EOF
-
-nginx -t || die "Nginx 最终配置测试失败"
-
-systemctl reload nginx
-
-curl -kfsS \
-    --resolve "${DOMAIN}:8443:127.0.0.1" \
-    "https://${DOMAIN}:8443/" >/dev/null \
-    || die "Nginx 伪装网站测试失败"
-
-log "Nginx 伪装网站正常"
-
-# ------------------------------------------------------------
-# 9. 安装最新版 Xray
-# ------------------------------------------------------------
-
-log "下载 Xray 官方安装脚本..."
-
-XRAY_INSTALL_SCRIPT="/tmp/xray-install.sh"
-
-curl -fsSL \
-    https://github.com/XTLS/Xray-install/raw/main/install-release.sh \
-    -o "$XRAY_INSTALL_SCRIPT"
-
-log "安装或更新至最新版 Xray..."
-
-bash "$XRAY_INSTALL_SCRIPT" @ install
-
-[[ -x "$XRAY_BIN" ]] || die "Xray 安装失败"
-
-"$XRAY_BIN" version
-
-# ------------------------------------------------------------
-# 10. 生成 REALITY 密钥、UUID、ShortID
-# ------------------------------------------------------------
-
-log "生成 REALITY 密钥..."
-
-KEY_OUT="$("$XRAY_BIN" x25519)"
-
-# 兼容旧版：
-# Private key: xxx
-# Public key: xxx
-#
-# 兼容中间版本：
-# PrivateKey: xxx
-# Password: xxx
-#
-# 兼容新版：
-# PrivateKey: xxx
-# Password (PublicKey): xxx
-
-PRIVATE_KEY="$(
-    printf '%s\n' "$KEY_OUT" |
-    awk -F: '
-        /^Private([[:space:]]*[Kk]ey|Key):/ {
-            sub(/^[^:]*:[[:space:]]*/, "")
-            gsub(/\r/, "")
-            print
-            exit
-        }
-    '
-)"
-
-PUBLIC_KEY="$(
-    printf '%s\n' "$KEY_OUT" |
-    awk -F: '
-        /^(Public[[:space:]]*[Kk]ey|Password)/ {
-            sub(/^[^:]*:[[:space:]]*/, "")
-            gsub(/\r/, "")
-            print
-            exit
-        }
-    '
-)"
-
-if [[ -z "$PRIVATE_KEY" || -z "$PUBLIC_KEY" ]]; then
-    echo "$KEY_OUT"
-    die "REALITY 密钥解析失败"
-fi
-
-UUID="$("$XRAY_BIN" uuid 2>/dev/null || uuidgen)"
-
-SHORT_ID="$(openssl rand -hex 8)"
-
-# ------------------------------------------------------------
-# 11. 保留较高 minClientVer
-# ------------------------------------------------------------
-
-log "检查原有 minClientVer..."
-
-MIN_CLIENT_VER="$MIN_CLIENT_VER_DEFAULT"
-
-[[ "$MIN_CLIENT_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
-    || die "默认 minClientVer 格式不正确"
-
-if [[ -f "$XRAY_CONFIG" ]]; then
-
-    jq empty "$XRAY_CONFIG" \
-        || die "原 Xray 配置不是有效 JSON，拒绝覆盖"
-
-    OLD_MINS="$(
-        jq -r '
-        .inbounds[]?
-        | select(.tag == "vless-in")
-        | .streamSettings.realitySettings.minClientVer // empty
-        ' "$XRAY_CONFIG"
-    )"
-
-    while IFS= read -r OLD_MIN; do
-
-        [[ -n "$OLD_MIN" ]] || continue
-
-        [[ "$OLD_MIN" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
-            || die "原有 minClientVer 格式异常：$OLD_MIN"
-
-        HIGHER="$(
-            printf '%s\n%s\n' "$MIN_CLIENT_VER" "$OLD_MIN" |
-            sort -V |
-            tail -n1
-        )"
-
-        MIN_CLIENT_VER="$HIGHER"
-
-    done <<< "$OLD_MINS"
-
-fi
-
-log "最终 minClientVer：$MIN_CLIENT_VER"
-
-# ------------------------------------------------------------
-# 12. 写入 Xray 配置
-# ------------------------------------------------------------
-
-log "写入 Xray 配置..."
-
-mkdir -p "$(dirname "$XRAY_CONFIG")"
-
-cat > "$XRAY_CONFIG" <<EOF
-{
-  "log": {
-    "loglevel": "warning"
-  },
-  "inbounds": [
-    {
-      "tag": "vless-in",
-      "listen": "0.0.0.0",
-      "port": 443,
-      "protocol": "vless",
-      "settings": {
-        "clients": [
-          {
-            "id": "${UUID}",
-            "flow": "xtls-rprx-vision",
-            "email": "auto@${DOMAIN}"
-          }
-        ],
-        "decryption": "none"
-      },
-      "streamSettings": {
-        "network": "tcp",
-        "security": "reality",
-        "realitySettings": {
-          "show": false,
-          "target": "${REALITY_TARGET}",
-          "xver": 0,
-          "serverNames": [
-            "${DOMAIN}"
-          ],
-          "privateKey": "${PRIVATE_KEY}",
-          "minClientVer": "${MIN_CLIENT_VER}",
-          "shortIds": [
-            "${SHORT_ID}"
-          ]
-        }
-      },
-      "sniffing": {
-        "enabled": true,
-        "destOverride": [
-          "http",
-          "tls",
-          "quic"
-        ],
-        "routeOnly": true
-      }
-    }
-  ],
-  "outbounds": [
-    {
-      "tag": "direct",
-      "protocol": "freedom",
-      "settings": {}
-    },
-    {
-      "tag": "block-cn",
-      "protocol": "blackhole",
-      "settings": {}
-    }
-  ],
-  "routing": {
-    "domainStrategy": "IPOnDemand",
-    "rules": [
-      {
-        "type": "field",
-        "inboundTag": [
-          "vless-in"
-        ],
-        "domain": [
-          "geosite:cn"
-        ],
-        "outboundTag": "block-cn"
-      },
-      {
-        "type": "field",
-        "inboundTag": [
-          "vless-in"
-        ],
-        "ip": [
-          "geoip:cn"
-        ],
-        "outboundTag": "block-cn"
-      }
-    ]
-  }
-}
-EOF
-
-# Xray 服务使用 xray 用户运行
-if id xray >/dev/null 2>&1; then
-    chown root:xray "$XRAY_CONFIG"
-    chmod 640 "$XRAY_CONFIG"
-fi
-
-# 测试配置
-"$XRAY_BIN" run -test -config "$XRAY_CONFIG" \
-    || die "Xray 配置测试失败"
-
-systemctl daemon-reload
-systemctl enable xray
-systemctl restart xray
-
-sleep 2
-
-systemctl is-active --quiet xray \
-    || die "Xray 服务启动失败"
-
-log "Xray 启动成功"
-
-# ------------------------------------------------------------
-# 13. 安装系统级回国流量屏蔽脚本
-# IPv4 + IPv6
-# iptables + ip6tables + ipset
-# ------------------------------------------------------------
-
-log "安装回国流量屏蔽脚本..."
-
-cat > /usr/local/sbin/vless-reality-firewall.sh <<'FIREWALL'
-#!/usr/bin/env bash
-set -Eeuo pipefail
-
-STATE="/etc/vless-reality"
-
-IPV4_LIST="${STATE}/china_ipv4.txt"
-IPV6_LIST="${STATE}/china_ipv6.txt"
-
-IPV4_URL="https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china.txt"
-IPV6_URL="https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china6.txt"
-
-TMP="$(mktemp -d)"
-
-cleanup() {
-    ipset destroy cnip_new 2>/dev/null || true
-    ipset destroy cnip6_new 2>/dev/null || true
-    rm -rf "$TMP"
+        chmod 644 "${NGINX_ROOT}/index.html"
+    fi
+    nginx -t || fail 'Nginx TLS 回落站点配置测试失败。'
+    systemctl reload nginx.service
+    ss -H -ltn 2>/dev/null | awk '$4 ~ /127\.0\.0\.1:8443$/ {found=1} END {exit !found}' \
+        || fail 'Nginx 没有在 127.0.0.1:8443 监听。'
 }
 
-trap cleanup EXIT
-
-log() {
-    echo "[INFO] $*"
+backup_xray_state() {
+    local stamp
+    stamp="$(date +%Y%m%d-%H%M%S)"
+    install -d -m 0700 "$BACKUP_ROOT"
+    BACKUP_DIR="$(mktemp -d "${BACKUP_ROOT}/install-${stamp}.XXXXXX")"
+    chmod 700 "$BACKUP_DIR"
+    [[ -x "$XRAY_BIN" ]] && cp -a "$XRAY_BIN" "$BACKUP_DIR/xray.before" || : > "$BACKUP_DIR/no-xray.before"
+    [[ -f "$XRAY_CONFIG" ]] && cp -a "$XRAY_CONFIG" "$BACKUP_DIR/config.json.before" || : > "$BACKUP_DIR/no-config.before"
+    [[ -d "$XRAY_ASSET_DIR" ]] && cp -a "$XRAY_ASSET_DIR" "$BACKUP_DIR/share.before" || : > "$BACKUP_DIR/no-share.before"
+    [[ -f "$STATE_FILE" ]] && cp -a "$STATE_FILE" "$BACKUP_DIR/state.json.before" || : > "$BACKUP_DIR/no-state.before"
+    [[ -d "$SHARE_DIR" ]] && cp -a "$SHARE_DIR" "$BACKUP_DIR/share-links.before" || : > "$BACKUP_DIR/no-share-links.before"
+    systemctl is-active --quiet xray.service && XRAY_WAS_ACTIVE=1 || XRAY_WAS_ACTIVE=0
 }
 
-die() {
-    echo "[ERROR] $*" >&2
-    exit 1
-}
-
-mkdir -p "$STATE"
-
-# ------------------------------------------------------------
-# 下载 IP 列表
-# 下载失败时使用上一份有效列表
-# ------------------------------------------------------------
-
-download_list() {
-
-    local url="$1"
-    local output="$2"
-    local old="$3"
-
-    if curl -fsSL --max-time 60 "$url" -o "$output"; then
-
-        [[ -s "$output" ]] || die "下载到的 IP 文件为空"
-
-    elif [[ -s "$old" ]]; then
-
-        echo "[WARN] IP 列表下载失败，使用已有文件：$old"
-        cp "$old" "$output"
-
+restore_xray_state() {
+    [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]] || return 0
+    err '正在尝试恢复安装前的 Xray 文件。'
+    systemctl stop xray.service >/dev/null 2>&1 || true
+    if [[ -f "$BACKUP_DIR/xray.before" ]]; then
+        install -D -m 0755 "$BACKUP_DIR/xray.before" "$XRAY_BIN"
+    elif [[ -f "$BACKUP_DIR/no-xray.before" ]]; then
+        rm -f "$XRAY_BIN"
+    fi
+    if [[ -f "$BACKUP_DIR/config.json.before" ]]; then
+        # Preserve original owner/mode as well as contents on rollback; the
+        # official installer may not have created the xray group if it failed.
+        install -d "$(dirname "$XRAY_CONFIG")"
+        cp -a "$BACKUP_DIR/config.json.before" "$XRAY_CONFIG"
+    elif [[ -f "$BACKUP_DIR/no-config.before" ]]; then
+        rm -f "$XRAY_CONFIG"
+    fi
+    if [[ -d "$BACKUP_DIR/share.before" ]]; then
+        rm -rf "$XRAY_ASSET_DIR"
+        cp -a "$BACKUP_DIR/share.before" "$XRAY_ASSET_DIR"
+    elif [[ -f "$BACKUP_DIR/no-share.before" ]]; then
+        rm -rf "$XRAY_ASSET_DIR"
+    fi
+    if [[ -f "$BACKUP_DIR/state.json.before" ]]; then
+        install -D -o root -g root -m 0600 "$BACKUP_DIR/state.json.before" "$STATE_FILE"
+    elif [[ -f "$BACKUP_DIR/no-state.before" ]]; then
+        rm -f "$STATE_FILE"
+    fi
+    if [[ -d "$BACKUP_DIR/share-links.before" ]]; then
+        rm -rf "$SHARE_DIR"
+        cp -a "$BACKUP_DIR/share-links.before" "$SHARE_DIR"
+    elif [[ -f "$BACKUP_DIR/no-share-links.before" ]]; then
+        rm -rf "$SHARE_DIR"
+    fi
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    if [[ "$XRAY_WAS_ACTIVE" -eq 1 ]]; then
+        systemctl restart xray.service >/dev/null 2>&1 || true
     else
+        systemctl stop xray.service >/dev/null 2>&1 || true
+    fi
+}
 
-        die "IP 列表下载失败，且没有可用的旧文件"
+install_or_update_xray() {
+    log '下载 XTLS 官方安装器，安装/更新到最新正式版。'
+    INSTALLER_FILE="${TMP_DIR}/install-release.sh"
+    curl -fL --retry 3 --connect-timeout 10 "$XRAY_INSTALLER_URL" -o "$INSTALLER_FILE"
+    chmod 700 "$INSTALLER_FILE"
+    XRAY_CHANGED=1
+    bash "$INSTALLER_FILE" install --without-geodata --manually-restart-later
+    [[ -x "$XRAY_BIN" ]] || fail '官方安装器完成后没有找到 /usr/local/bin/xray。'
+    # The official installer may enable/start the service on first install.
+    # Stop it until the completed config has passed xray run -test.
+    systemctl stop xray.service >/dev/null 2>&1 || true
+    local version_line
+    version_line="$(xray_version_line)" || fail '无法读取 Xray 版本。'
+    log "当前 Xray：${version_line}"
+    version_at_least "$version_line" "$XRAY_MIN_VERSION" || fail "Xray 版本低于最低要求 ${XRAY_MIN_VERSION}。"
 
+    log '更新 GeoIP Full / GeoSite Expanded 数据，供中国大陆拦截规则使用。'
+    bash "$INSTALLER_FILE" update-geodata
+}
+
+load_or_create_state() {
+    if [[ -s "$STATE_FILE" ]]; then
+        log '读取现有密钥和 UUID；不会重新生成或丢弃已有账号。'
+        python3 - "$STATE_FILE" <<'PYCODE'
+import json, sys
+x = json.load(open(sys.argv[1], encoding='utf-8'))
+for key in ('privateKey', 'publicKey', 'shortId', 'clients'):
+    if key not in x:
+        raise SystemExit('state.json 缺少字段：' + key)
+if not isinstance(x['clients'], list):
+    raise SystemExit('state.json clients 格式错误')
+if not x['clients']:
+    raise SystemExit('state.json 没有客户端账号')
+PYCODE
+        chmod 600 "$STATE_FILE"
+        return
     fi
 
+    if managed_tag_exists; then
+        fail '发现已有本项目 inbound tag，但缺少 state.json。为避免丢失原 UUID/密钥，请先恢复 /root/vless-reality/state.json。'
+    fi
+
+    log '首次生成 REALITY X25519 密钥与 shortId。'
+    "$XRAY_BIN" x25519 > "${TMP_DIR}/x25519.txt" 2>&1 \
+        || { cat "${TMP_DIR}/x25519.txt" >&2; fail 'xray x25519 执行失败。'; }
+    python3 - "${TMP_DIR}/x25519.txt" "$STATE_FILE" <<'PYCODE'
+import json, re, secrets, sys
+text = open(sys.argv[1], encoding='utf-8', errors='replace').read()
+values = {}
+for line in text.splitlines():
+    m = re.match(r'\s*([^:]+):\s*(\S+)\s*$', line)
+    if not m:
+        continue
+    key = re.sub(r'[^a-z]', '', m.group(1).lower())
+    value = m.group(2)
+    if key in ('privatekey', 'private'):
+        values['privateKey'] = value
+    elif key in ('password', 'publickey', 'public'):
+        values['publicKey'] = value
+if not values.get('privateKey') or not values.get('publicKey'):
+    raise SystemExit('无法解析 xray x25519 的 PrivateKey / Password(PublicKey) 输出')
+values.update(shortId=secrets.token_hex(8), clients=[])
+with open(sys.argv[2], 'w', encoding='utf-8') as f:
+    json.dump(values, f, ensure_ascii=False, indent=2)
+    f.write('\n')
+PYCODE
+    chmod 600 "$STATE_FILE"
 }
 
-download_list "$IPV4_URL" "$TMP/ipv4_raw" "$IPV4_LIST"
-download_list "$IPV6_URL" "$TMP/ipv6_raw" "$IPV6_LIST"
-
-# ------------------------------------------------------------
-# 标准化 IP 文件
-# ------------------------------------------------------------
-
-awk '
-{
-    sub(/\r$/, "")
-    if (NF && $1 !~ /^#/) print $1
+reconcile_existing_clients() {
+    [[ -s "$XRAY_CONFIG" ]] || return 0
+    python3 - "$XRAY_CONFIG" "$STATE_FILE" "$TAG4" "$TAG6" <<'PYCODE'
+import json, sys
+config_path, state_path, *tags = sys.argv[1:]
+try:
+    cfg = json.load(open(config_path, encoding='utf-8'))
+except Exception:
+    raise SystemExit(0)
+state = json.load(open(state_path, encoding='utf-8'))
+ids = {c.get('id') for c in state['clients']}
+for inbound in cfg.get('inbounds', []):
+    if not isinstance(inbound, dict) or inbound.get('tag') not in tags:
+        continue
+    reality = inbound.get('streamSettings', {}).get('realitySettings', {})
+    if reality.get('privateKey') and reality['privateKey'] != state['privateKey']:
+        raise SystemExit('现有受管入站的 REALITY privateKey 与 state.json 不一致；停止以避免更换节点身份。')
+    if reality.get('shortIds') and state['shortId'] not in reality['shortIds']:
+        raise SystemExit('现有受管入站的 shortIds 与 state.json 不一致；停止以避免更换节点身份。')
+    for client in inbound.get('settings', {}).get('clients', []):
+        uid = client.get('id') if isinstance(client, dict) else None
+        if uid and uid not in ids:
+            number = len(state['clients']) + 1
+            email = client.get('email', f'imported-{number}@vless.local')
+            state['clients'].append({'id': uid, 'email': email, 'remark': email})
+            ids.add(uid)
+with open(state_path, 'w', encoding='utf-8') as f:
+    json.dump(state, f, ensure_ascii=False, indent=2)
+    f.write('\n')
+PYCODE
+    chmod 600 "$STATE_FILE"
 }
-' "$TMP/ipv4_raw" > "$TMP/ipv4"
 
-awk '
-{
-    sub(/\r$/, "")
-    if (NF && $1 !~ /^#/) print $1
+extend_client_state() {
+    local count prefix
+    count="$(ask '客户端 UUID 总数（1–100；已有账号会保留，不会自动删除）' '1')"
+    [[ "$count" =~ ^[0-9]+$ ]] && (( 10#$count >= 1 && 10#$count <= 100 )) || fail '账号数量必须是 1–100。'
+    prefix="$(ask '客户端备注前缀' 'VPS')"
+    prefix="$(printf '%s' "$prefix" | tr -cd 'A-Za-z0-9_-')"
+    [[ -n "$prefix" ]] || fail '备注前缀不能为空。'
+    python3 - "$STATE_FILE" "$count" "$prefix" <<'PYCODE'
+import json, sys, uuid
+path, count, prefix = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+state = json.load(open(path, encoding='utf-8'))
+clients = state['clients']
+while len(clients) < count:
+    n = len(clients) + 1
+    clients.append({'id': str(uuid.uuid4()), 'email': f'{prefix}-{n:02d}@vless.local', 'remark': f'{prefix}-{n:02d}'})
+state['clients'] = clients
+with open(path, 'w', encoding='utf-8') as f:
+    json.dump(state, f, ensure_ascii=False, indent=2)
+    f.write('\n')
+PYCODE
+    chmod 600 "$STATE_FILE"
 }
-' "$TMP/ipv6_raw" > "$TMP/ipv6"
 
-# ------------------------------------------------------------
-# 基础数据检查
-#
-# 项目自身的 guard 对中国 IPv4/IPv6 列表
-# 分别采用 3000 / 1000 行最低检查门槛。
-# ------------------------------------------------------------
+build_xray_config() {
+    XRAY_CONFIG_TMP="${TMP_DIR}/config.json"
+    python3 - "$XRAY_CONFIG" "$XRAY_CONFIG_TMP" "$STATE_FILE" "$FAMILY" "$CONNECT_DOMAIN" "$TAG4" "$TAG6" "$REALITY_MIN_CLIENT_VERSION" <<'PYCODE'
+import copy, json, os, re, sys
+src, out, state_path, family, domain, tag4, tag6, baseline = sys.argv[1:]
 
-IPV4_COUNT="$(
-    grep -Ec '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(/[0-9]+)?$' \
-    "$TMP/ipv4" || true
-)"
+def version_tuple(value, label):
+    if not isinstance(value, str) or not re.fullmatch(r'\d+\.\d+\.\d+', value):
+        raise SystemExit(f'{label} 版本格式无效：{value!r}；要求 x.y.z')
+    parts = tuple(int(x) for x in value.split('.'))
+    if any(x > 255 for x in parts):
+        raise SystemExit(f'{label} 版本段超出范围：{value}')
+    return parts
 
-IPV6_COUNT="$(
-    grep -Ec '^[0-9a-fA-F:]+(/[0-9]+)?$' \
-    "$TMP/ipv6" || true
-)"
+baseline_tuple = version_tuple(baseline, '内置最低')
+if os.path.exists(src):
+    try:
+        cfg = json.load(open(src, encoding='utf-8'))
+    except Exception as exc:
+        raise SystemExit(f'现有 Xray 配置不是合法 JSON，拒绝覆盖：{exc}')
+else:
+    cfg = {}
+if not isinstance(cfg, dict):
+    raise SystemExit('Xray 配置根节点必须是 JSON object')
+if 'inbounds' not in cfg:
+    cfg['inbounds'] = []
+if not isinstance(cfg['inbounds'], list):
+    raise SystemExit('现有 inbounds 不是数组，拒绝修改')
+if 'outbounds' not in cfg:
+    cfg['outbounds'] = []
+if not isinstance(cfg['outbounds'], list):
+    raise SystemExit('现有 outbounds 不是数组，拒绝修改')
 
-[[ "$IPV4_COUNT" -ge 3000 ]] \
-    || die "IPv4 列表数量异常：$IPV4_COUNT"
+state = json.load(open(state_path, encoding='utf-8'))
+clients = []
+for item in state['clients']:
+    if not isinstance(item, dict) or not item.get('id'):
+        raise SystemExit('state.json 中存在无效客户端记录')
+    clients.append({'id': item['id'], 'flow': 'xtls-rprx-vision', 'email': item.get('email', item.get('remark', 'client'))})
 
-[[ "$IPV6_COUNT" -ge 1000 ]] \
-    || die "IPv6 列表数量异常：$IPV6_COUNT"
+managed_tags = {tag4, tag6}
+old_minimums = [baseline_tuple]
+for inbound in cfg['inbounds']:
+    if isinstance(inbound, dict) and inbound.get('tag') in managed_tags:
+        if inbound.get('protocol') != 'vless':
+            raise SystemExit(f"tag {inbound.get('tag')} 已存在但不是 VLESS，拒绝覆盖")
+        stream = inbound.get('streamSettings', {})
+        if not isinstance(stream, dict) or stream.get('security') != 'reality':
+            raise SystemExit(f"tag {inbound.get('tag')} 已存在但不是 REALITY，拒绝覆盖")
+        reality = stream.get('realitySettings', {})
+        if isinstance(reality, dict) and reality.get('minClientVer'):
+            old_minimums.append(version_tuple(reality['minClientVer'], f"tag {inbound.get('tag')} minClientVer"))
+minimum = '.'.join(str(x) for x in max(old_minimums))
 
-# ------------------------------------------------------------
-# 创建活动集合
-# ------------------------------------------------------------
+base_stream = {
+    'network': 'raw',
+    'security': 'reality',
+    'realitySettings': {
+        'show': False,
+        'target': '127.0.0.1:8443',
+        'serverNames': [domain],
+        'privateKey': state['privateKey'],
+        'shortIds': [state['shortId']],
+        'minClientVer': minimum,
+    },
+}
 
-ipset create cnip hash:net \
-    family inet \
-    -exist
+# Xray treats the wildcard '::' listener as dual-stack by default. Do not
+# create two same-port listeners for IPv4+IPv6; use one listener instead.
+active_tag = tag6 if family == '2' else tag4
+listen = '::' if family in ('2', '3') else '0.0.0.0'
+if family == '2':
+    base_stream['sockopt'] = {'v6only': True}
 
-ipset create cnip6 hash:net \
-    family inet6 \
-    -exist
+found_by_tag = {}
+for tag in managed_tags:
+    found = [i for i, item in enumerate(cfg['inbounds']) if isinstance(item, dict) and item.get('tag') == tag]
+    if len(found) > 1:
+        raise SystemExit(f'发现重复的受管 inbound tag：{tag}，拒绝继续')
+    if found:
+        found_by_tag[tag] = found[0]
 
-# 清理可能残留的临时集合
-ipset destroy cnip_new 2>/dev/null || true
-ipset destroy cnip6_new 2>/dev/null || true
+# Remove the stale managed inbound (for example when switching IPv4/IPv6 mode).
+cfg['inbounds'] = [item for item in cfg['inbounds']
+                   if not (isinstance(item, dict) and item.get('tag') in managed_tags and item.get('tag') != active_tag)]
+item = {
+    'tag': active_tag,
+    'listen': listen,
+    'port': 443,
+    'protocol': 'vless',
+    'settings': {'clients': copy.deepcopy(clients), 'decryption': 'none'},
+    'streamSettings': copy.deepcopy(base_stream),
+}
+if active_tag in found_by_tag:
+    old_index = found_by_tag[active_tag]
+    # Recalculate after a possible removal of an earlier stale inbound.
+    current_index = next(i for i, old in enumerate(cfg['inbounds'])
+                         if isinstance(old, dict) and old.get('tag') == active_tag)
+    cfg['inbounds'][current_index] = item
+else:
+    cfg['inbounds'].append(item)
 
-# 创建新集合
-ipset create cnip_new hash:net \
-    family inet \
-    hashsize 4096 \
-    maxelem 262144
+# Fresh Xray installations may have no normal outbound. Add a direct default
+# only when there is no other usable outbound besides this project's blackhole.
+non_block_outbounds = [item for item in cfg['outbounds'] if isinstance(item, dict) and item.get('tag') != 'block-cn']
+if not non_block_outbounds:
+    direct = next((item for item in cfg['outbounds'] if isinstance(item, dict) and item.get('tag') == 'direct'), None)
+    if direct is None:
+        cfg['outbounds'].insert(0, {'tag': 'direct', 'protocol': 'freedom', 'settings': {}})
+    elif direct.get('protocol') != 'freedom':
+        raise SystemExit('现有 direct outbound 不是 freedom，拒绝覆盖')
 
-ipset create cnip6_new hash:net \
-    family inet6 \
-    hashsize 4096 \
-    maxelem 262144
+# Add/update only the reserved block-cn outbound.
+block_outbounds = [i for i, item in enumerate(cfg['outbounds']) if isinstance(item, dict) and item.get('tag') == 'block-cn']
+if len(block_outbounds) > 1:
+    raise SystemExit('发现多个 block-cn outbound，拒绝猜测哪个由本项目管理')
+block = {'tag': 'block-cn', 'protocol': 'blackhole', 'settings': {}}
+if block_outbounds:
+    old = cfg['outbounds'][block_outbounds[0]]
+    if old.get('protocol') != 'blackhole':
+        raise SystemExit('现有 block-cn outbound 不是 blackhole，拒绝覆盖')
+    # Keep the project's blackhole outbound last so it cannot become the
+    # implicit default for traffic not matched by a routing rule.
+    cfg['outbounds'] = [item for item in cfg['outbounds']
+                        if not (isinstance(item, dict) and item.get('tag') == 'block-cn')]
+    cfg['outbounds'].append(block)
+else:
+    cfg['outbounds'].append(block)
 
-# ------------------------------------------------------------
-# 导入 IPv4
-# ------------------------------------------------------------
+routing = cfg.setdefault('routing', {})
+if not isinstance(routing, dict):
+    raise SystemExit('现有 routing 不是 object，拒绝修改')
+if routing.get('script'):
+    raise SystemExit('现有 routing.script 正在接管路由；为避免中国大陆拦截规则失效，拒绝自动合并。')
+strategy = routing.get('domainStrategy', 'AsIs')
+if strategy not in (None, '', 'AsIs', 'IPIfNonMatch', 'IPOnDemand'):
+    raise SystemExit(f'不支持当前 routing.domainStrategy：{strategy}')
+# IPOnDemand ensures the geoip rule can resolve domain destinations to IPs.
+routing['domainStrategy'] = 'IPOnDemand'
+rules = routing.setdefault('rules', [])
+if not isinstance(rules, list):
+    raise SystemExit('现有 routing.rules 不是数组，拒绝修改')
 
-while IFS= read -r cidr; do
+# Remove only prior project-owned CN rules, leaving every unrelated rule intact.
+def is_our_cn_rule(rule):
+    if not isinstance(rule, dict) or rule.get('outboundTag') != 'block-cn':
+        return False
+    tags = rule.get('inboundTag', []) or []
+    if isinstance(tags, str):
+        tags = [tags]
+    if not isinstance(tags, list):
+        return False
+    domains = rule.get('domain') or []
+    ips = rule.get('ip') or []
+    if isinstance(domains, str):
+        domains = [domains]
+    if isinstance(ips, str):
+        ips = [ips]
+    if not isinstance(domains, list) or not isinstance(ips, list):
+        return False
+    return bool(tags) and set(tags).issubset(managed_tags) and ('geosite:cn' in domains or 'geoip:cn' in ips)
+rules = [rule for rule in rules if not is_our_cn_rule(rule)]
+cn_rules = [
+    {'type': 'field', 'inboundTag': [active_tag], 'domain': ['geosite:cn'], 'outboundTag': 'block-cn'},
+    {'type': 'field', 'inboundTag': [active_tag], 'ip': ['geoip:cn'], 'outboundTag': 'block-cn'},
+]
+routing['rules'] = cn_rules + rules
 
-    [[ -n "$cidr" ]] || continue
+with open(out, 'w', encoding='utf-8') as f:
+    json.dump(cfg, f, ensure_ascii=False, indent=2)
+    f.write('\n')
+print(f'minClientVer={minimum}')
+print('routing.domainStrategy=IPOnDemand')
+print('target=127.0.0.1:8443')
+print('serverName=' + domain)
+PYCODE
+}
 
-    ipset add cnip_new "$cidr" -exist
-
-done < "$TMP/ipv4"
-
-# ------------------------------------------------------------
-# 导入 IPv6
-# ------------------------------------------------------------
-
-while IFS= read -r cidr; do
-
-    [[ -n "$cidr" ]] || continue
-
-    ipset add cnip6_new "$cidr" -exist
-
-done < "$TMP/ipv6"
-
-# ------------------------------------------------------------
-# 检查导入结果
-# ------------------------------------------------------------
-
-ACTUAL_IPV4="$(
-    ipset list cnip_new |
-    awk '/Number of entries:/ {print $4}'
-)"
-
-ACTUAL_IPV6="$(
-    ipset list cnip6_new |
-    awk '/Number of entries:/ {print $4}'
-)"
-
-[[ "${ACTUAL_IPV4:-0}" -ge 3000 ]] \
-    || die "IPv4 集合导入异常"
-
-[[ "${ACTUAL_IPV6:-0}" -ge 1000 ]] \
-    || die "IPv6 集合导入异常"
-
-# ------------------------------------------------------------
-# 原子交换集合
-# 新集合完全构建后才替换旧集合
-# ------------------------------------------------------------
-
-ipset swap cnip_new cnip
-ipset swap cnip6_new cnip6
-
-# 更新本地数据文件
-install -m 644 "$TMP/ipv4" "$IPV4_LIST"
-install -m 644 "$TMP/ipv6" "$IPV6_LIST"
-
-# ------------------------------------------------------------
-# IPv4 防火墙规则
-# ------------------------------------------------------------
-
-iptables -N VLESS_REALITY_CN_OUT 2>/dev/null || true
-
-iptables -F VLESS_REALITY_CN_OUT
-
-# 已建立连接及相关回包放行
-# 避免影响来自中国客户端的已有连接
-
-iptables -A VLESS_REALITY_CN_OUT \
-    -m conntrack \
-    --ctstate ESTABLISHED,RELATED \
-    -j RETURN
-
-# 新建及其他非已建立连接到中国 IPv4 的流量 DROP
-
-iptables -A VLESS_REALITY_CN_OUT \
-    -m set \
-    --match-set cnip dst \
-    -j DROP
-
-iptables -A VLESS_REALITY_CN_OUT -j RETURN
-
-# 在 OUTPUT 前部加入规则，避免被普通放行规则提前绕过
-
-iptables -C OUTPUT -j VLESS_REALITY_CN_OUT 2>/dev/null || \
-    iptables -I OUTPUT 1 -j VLESS_REALITY_CN_OUT
-
-# ------------------------------------------------------------
-# IPv6 防火墙规则
-# ------------------------------------------------------------
-
-ip6tables -N VLESS_REALITY_CN_OUT 2>/dev/null || true
-
-ip6tables -F VLESS_REALITY_CN_OUT
-
-# 已建立连接及相关回包放行
-
-ip6tables -A VLESS_REALITY_CN_OUT \
-    -m conntrack \
-    --ctstate ESTABLISHED,RELATED \
-    -j RETURN
-
-# 新建及其他非已建立连接到中国 IPv6 的流量 DROP
-
-ip6tables -A VLESS_REALITY_CN_OUT \
-    -m set \
-    --match-set cnip6 dst \
-    -j DROP
-
-ip6tables -A VLESS_REALITY_CN_OUT -j RETURN
-
-ip6tables -C OUTPUT -j VLESS_REALITY_CN_OUT 2>/dev/null || \
-    ip6tables -I OUTPUT 1 -j VLESS_REALITY_CN_OUT
-
-# ------------------------------------------------------------
-# 完成
-# ------------------------------------------------------------
-
-log "IPv4 IP 数量：$ACTUAL_IPV4"
-log "IPv6 IP 数量：$ACTUAL_IPV6"
-
-log "IPv4 回国流量屏蔽规则已应用"
-log "IPv6 回国流量屏蔽规则已应用"
-
-FIREWALL
-
-chmod 700 /usr/local/sbin/vless-reality-firewall.sh
-
-# 首次应用屏蔽规则
-/usr/local/sbin/vless-reality-firewall.sh
-
-# ------------------------------------------------------------
-# 14. 防火墙 systemd 服务
-# ------------------------------------------------------------
-
-cat > /etc/systemd/system/vless-reality-firewall.service <<'EOF'
+install_firewall() {
+    log '安装独立 iptables 链：放行 TCP 10085/80/443，阻断 ping；不改动 UDP 443。'
+    cat > "$FW_SCRIPT" <<'FW'
+#!/usr/bin/env bash
+set -euo pipefail
+apply_family() {
+    local bin="$1" chain="VLESS_REALITY_IN"
+    command -v "$bin" >/dev/null 2>&1 || { [[ "$bin" == ip6tables ]] && return 0; echo "$bin not found" >&2; return 1; }
+    "$bin" -S INPUT >/dev/null 2>&1 || { [[ "$bin" == ip6tables ]] && return 0; echo "$bin INPUT chain unavailable" >&2; return 1; }
+    if ! "$bin" -S "$chain" >/dev/null 2>&1; then
+        "$bin" -N "$chain"
+    else
+        if ! { "$bin" -S "$chain" | grep -q -- '--comment vless-reality-managed-chain-v3' || "$bin" -S "$chain" | grep -q -- '--comment vless-reality-managed-chain-v2'; }; then
+            echo "Refusing to flush unowned chain $chain in $bin" >&2
+            return 1
+        fi
+    fi
+    "$bin" -F "$chain"
+    "$bin" -A "$chain" -p tcp --dport 10085 -m comment --comment 'vless-reality-ssh-10085' -j ACCEPT
+    "$bin" -A "$chain" -p tcp --dport 80 -m comment --comment 'vless-reality-acme-http-80' -j ACCEPT
+    "$bin" -A "$chain" -p tcp --dport 443 -m comment --comment 'vless-reality-tcp-443' -j ACCEPT
+    "$bin" -A "$chain" -m comment --comment 'vless-reality-managed-chain-v3' -j RETURN
+    "$bin" -C INPUT -j "$chain" 2>/dev/null || "$bin" -I INPUT 1 -j "$chain"
+    if [[ "$bin" == iptables ]]; then
+        "$bin" -C INPUT -p icmp --icmp-type echo-request -m comment --comment 'vless-reality-drop-ping' -j DROP 2>/dev/null || \
+            "$bin" -I INPUT 2 -p icmp --icmp-type echo-request -m comment --comment 'vless-reality-drop-ping' -j DROP
+    else
+        "$bin" -C INPUT -p ipv6-icmp --icmpv6-type echo-request -m comment --comment 'vless-reality-drop-ping6' -j DROP 2>/dev/null || \
+            "$bin" -I INPUT 2 -p ipv6-icmp --icmpv6-type echo-request -m comment --comment 'vless-reality-drop-ping6' -j DROP
+    fi
+}
+apply_family iptables
+apply_family ip6tables
+FW
+    chmod 700 "$FW_SCRIPT"
+    cat > "$FW_UNIT" <<EOF
 [Unit]
-Description=VLESS REALITY China Traffic Firewall
-After=network-online.target
-Wants=network-online.target
-Before=xray.service
+Description=VLESS REALITY dedicated iptables rules
+After=network-pre.target
+Before=network.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/vless-reality-firewall.sh
+ExecStart=${FW_SCRIPT}
 RemainAfterExit=yes
 
 [Install]
 WantedBy=multi-user.target
 EOF
+    systemctl daemon-reload
+    systemctl enable --now vless-reality-firewall.service
+}
 
-# ------------------------------------------------------------
-# 15. 中国 IP 列表定期更新服务
-# ------------------------------------------------------------
-
-cat > /etc/systemd/system/vless-reality-cnip.service <<'EOF'
-[Unit]
-Description=Update China IPv4 IPv6 IP Lists
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/sbin/vless-reality-firewall.sh
-EOF
-
-cat > /etc/systemd/system/vless-reality-cnip.timer <<'EOF'
-[Unit]
-Description=Weekly China IP List Refresh
-
-[Timer]
-OnCalendar=Sun *-*-* 04:40:00
-RandomizedDelaySec=30m
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-EOF
-
-systemctl daemon-reload
-
-systemctl enable --now vless-reality-firewall.service
-systemctl enable --now vless-reality-cnip.timer
-
-# ------------------------------------------------------------
-# 16. Xray 每周自动更新脚本
-# 备份二进制及 GeoIP / GeoSite
-# 更新失败自动回滚
-# ------------------------------------------------------------
-
-log "安装 Xray 自动更新脚本..."
-
-cat > /usr/local/sbin/vless-reality-update.sh <<'UPDATE'
+install_update_timer() {
+    log '配置每周自动更新 Xray 与 Geo 数据。'
+    cat > "$UPDATE_SCRIPT" <<'UPD'
 #!/usr/bin/env bash
 set -Eeuo pipefail
-
-BIN="/usr/local/bin/xray"
-CONFIG="/usr/local/etc/xray/config.json"
-DAT_DIR="/usr/local/share/xray"
-
-INSTALL_SCRIPT="/tmp/xray-install.sh"
-
-BACKUP_DIR="$(mktemp -d /var/backups/vless-reality-update.XXXXXX)"
-
-LOCK_FILE="/run/lock/vless-reality-update.lock"
-
-mkdir -p /run/lock
-
-exec 9>"$LOCK_FILE"
-
-if ! flock -n 9; then
-    echo "[INFO] 已有 Xray 更新任务运行，退出"
-    exit 0
-fi
-
-log() {
-    echo "[INFO] $*"
-}
-
-err() {
-    echo "[ERROR] $*" >&2
-}
-
-cleanup() {
-    rm -rf "$BACKUP_DIR"
-}
-
+XRAY_BIN=/usr/local/bin/xray
+XRAY_CONFIG=/usr/local/etc/xray/config.json
+XRAY_ASSET_DIR=/usr/local/share/xray
+INSTALLER_URL=https://github.com/XTLS/Xray-install/raw/main/install-release.sh
+STATE_DIR=/root/vless-reality
+BACKUP_ROOT="$STATE_DIR/backups"
+MIN_VERSION=26.9.8
+STAMP="$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$BACKUP_ROOT"
+BACKUP="$(mktemp -d "$BACKUP_ROOT/update-${STAMP}.XXXXXX")"
+chmod 700 "$BACKUP"
+[[ -x "$XRAY_BIN" ]] || { echo 'Xray binary missing' >&2; exit 1; }
+WAS_ACTIVE=0
+systemctl is-active --quiet xray.service && WAS_ACTIVE=1 || true
+cp -a "$XRAY_BIN" "$BACKUP/xray.before"
+[[ -f "$XRAY_CONFIG" ]] && cp -a "$XRAY_CONFIG" "$BACKUP/config.json.before"
+[[ -d "$XRAY_ASSET_DIR" ]] && cp -a "$XRAY_ASSET_DIR" "$BACKUP/share.before"
+TMP="$(mktemp -d)"
+cleanup() { rm -rf "$TMP"; }
 trap cleanup EXIT
-
-[[ -x "$BIN" ]] || {
-    err "Xray 二进制不存在"
-    exit 1
-}
-
-[[ -f "$CONFIG" ]] || {
-    err "Xray 配置不存在"
-    exit 1
-}
-
-# ------------------------------------------------------------
-# 备份旧版本
-# ------------------------------------------------------------
-
-log "备份原 Xray 二进制..."
-
-cp -a "$BIN" "$BACKUP_DIR/xray"
-
-mkdir -p "$BACKUP_DIR/geodata"
-
-for FILE in geoip.dat geosite.dat; do
-
-    if [[ -f "${DAT_DIR}/${FILE}" ]]; then
-        cp -a "${DAT_DIR}/${FILE}" "$BACKUP_DIR/geodata/${FILE}"
-        touch "$BACKUP_DIR/geodata/${FILE}.present"
-    fi
-
-done
-
-# ------------------------------------------------------------
-# 失败回滚
-# ------------------------------------------------------------
-
 rollback() {
-
-    err "更新失败，开始恢复旧版 Xray..."
-
-    cp -a "$BACKUP_DIR/xray" "$BIN"
-
-    mkdir -p "$DAT_DIR"
-
-    for FILE in geoip.dat geosite.dat; do
-
-        if [[ -f "$BACKUP_DIR/geodata/${FILE}.present" ]]; then
-
-            cp -a "$BACKUP_DIR/geodata/${FILE}" "${DAT_DIR}/${FILE}"
-
-        else
-
-            rm -f "${DAT_DIR}/${FILE}"
-
-        fi
-
-    done
-
-    systemctl daemon-reload
-
-    if systemctl restart xray; then
-
-        sleep 2
-
-        if systemctl is-active --quiet xray; then
-            log "旧版 Xray 已成功恢复"
-        else
-            err "旧版 Xray 恢复后仍未正常运行"
-        fi
-
-    else
-
-        err "旧版 Xray 重启失败，请检查服务日志"
-
+    echo 'Update failed; rolling back Xray binary, config and Geo data.' >&2
+    systemctl stop xray.service >/dev/null 2>&1 || true
+    install -m 0755 "$BACKUP/xray.before" "$XRAY_BIN"
+    [[ -f "$BACKUP/config.json.before" ]] && cp -a "$BACKUP/config.json.before" "$XRAY_CONFIG"
+    if [[ -d "$BACKUP/share.before" ]]; then
+        rm -rf "$XRAY_ASSET_DIR"
+        cp -a "$BACKUP/share.before" "$XRAY_ASSET_DIR"
     fi
-
+    if [[ "$WAS_ACTIVE" == 1 ]]; then
+        systemctl start xray.service >/dev/null 2>&1 || true
+    fi
 }
-
-# ------------------------------------------------------------
-# 下载官方更新脚本
-# ------------------------------------------------------------
-
-log "获取 Xray 官方安装脚本..."
-
-if ! curl -fsSL \
-    https://github.com/XTLS/Xray-install/raw/main/install-release.sh \
-    -o "$INSTALL_SCRIPT"; then
-
-    err "无法获取 Xray 官方安装脚本"
-    exit 1
-
+curl -fL --retry 3 --connect-timeout 10 "$INSTALLER_URL" -o "$TMP/install-release.sh"
+chmod 700 "$TMP/install-release.sh"
+if ! bash "$TMP/install-release.sh" install --without-geodata --manually-restart-later; then
+    rollback; exit 1
 fi
-
-# ------------------------------------------------------------
-# 安装最新版
-#
-# --manually-restart-later:
-# 安装期间不自动停止或重启 Xray
-#
-# --no-update-service:
-# 不覆盖已经存在的 systemd 服务文件
-# ------------------------------------------------------------
-
-log "更新 Xray..."
-
-if ! bash "$INSTALL_SCRIPT" @ install \
-    --manually-restart-later \
-    --no-update-service; then
-
-    rollback
-    exit 1
-
+if ! bash "$TMP/install-release.sh" update-geodata; then
+    rollback; exit 1
 fi
+VERSION_OUTPUT="$("$XRAY_BIN" version 2>&1)" || { rollback; exit 1; }
+VERSION_LINE="${VERSION_OUTPUT%%$'
+'*}"
+python3 - "$VERSION_LINE" "$MIN_VERSION" <<'PYVER' || { rollback; exit 1; }
+import re, sys
 
-# ------------------------------------------------------------
-# 检查新版本配置
-# ------------------------------------------------------------
-
-log "检查新版本配置..."
-
-if ! "$BIN" run -test -config "$CONFIG"; then
-
-    err "新版本配置测试失败"
-
-    rollback
-
-    exit 1
-
+def parse(text):
+    match = re.search(r'(\d+)\.(\d+)\.(\d+)', text)
+    if not match:
+        raise SystemExit(1)
+    return tuple(map(int, match.groups()))
+if parse(sys.argv[1]) < parse(sys.argv[2]):
+    raise SystemExit(1)
+PYVER
+[[ -s /usr/local/share/xray/geoip.dat && -s /usr/local/share/xray/geosite.dat ]] || { rollback; exit 1; }
+if ! "$XRAY_BIN" run -test -config "$XRAY_CONFIG"; then
+    rollback; exit 1
 fi
-
-# ------------------------------------------------------------
-# 重启 Xray
-# ------------------------------------------------------------
-
-log "重启 Xray..."
-
-if ! systemctl restart xray; then
-
-    rollback
-
-    exit 1
-
+if [[ "$WAS_ACTIVE" == 1 ]]; then
+    if ! systemctl restart xray.service || ! systemctl is-active --quiet xray.service; then
+        rollback; exit 1
+    fi
+else
+    systemctl stop xray.service >/dev/null 2>&1 || true
 fi
-
-sleep 3
-
-if ! systemctl is-active --quiet xray; then
-
-    err "新版本 Xray 启动失败"
-
-    rollback
-
-    exit 1
-
-fi
-
-# ------------------------------------------------------------
-# 最终结果
-# ------------------------------------------------------------
-
-log "Xray 更新成功"
-
-"$BIN" version
-
-log "服务运行正常"
-
-UPDATE
-
-chmod 700 /usr/local/sbin/vless-reality-update.sh
-
-# ------------------------------------------------------------
-# 17. Xray 每周自动更新 systemd
-# ------------------------------------------------------------
-
-cat > /etc/systemd/system/vless-reality-update.service <<'EOF'
+echo "Xray update successful: $VERSION_LINE"
+echo "Backup kept at: $BACKUP"
+UPD
+    chmod 700 "$UPDATE_SCRIPT"
+    cat > "$UPDATE_SERVICE" <<EOF
 [Unit]
-Description=Weekly Xray Update
-After=network-online.target
-Wants=network-online.target
+Description=Weekly Xray-core and Geo data update (VLESS REALITY)
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/vless-reality-update.sh
+ExecStart=${UPDATE_SCRIPT}
 EOF
-
-cat > /etc/systemd/system/vless-reality-update.timer <<'EOF'
+    cat > "$UPDATE_TIMER" <<'EOF'
 [Unit]
-Description=Weekly Xray Update Timer
+Description=Weekly Xray-core and Geo data update timer
 
 [Timer]
 OnCalendar=Sun *-*-* 04:20:00
@@ -1134,135 +945,148 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 EOF
+    systemctl daemon-reload
+    systemctl enable --now vless-reality-xray-update.timer
+}
 
-systemctl daemon-reload
+export_share_links() {
+    python3 - "$STATE_FILE" "$SHARE_DIR" "$CONNECT_DOMAIN" "$FAMILY" "${SERVER_IPV4:-}" "${SERVER_IPV6:-}" "$VLESS_PORT" <<'PYCODE'
+import json, os, sys, urllib.parse
+state_path, out, domain, family, ip4, ip6, port = sys.argv[1:]
+state = json.load(open(state_path, encoding='utf-8'))
+os.makedirs(out, mode=0o700, exist_ok=True)
+readme = [
+    'VLESS + REALITY + Vision share bundle',
+    'Client Address: VPS public IP (see each generated link filename)',
+    f'REALITY SNI: {domain}',
+    'REALITY target: 127.0.0.1:8443 (local Nginx)',
+    f'Minimum REALITY client version: {state.get("minClientVer", "26.3.27")}',
+    f'Client count: {len(state["clients"])}',
+    'Keep this directory private.',
+]
+hosts = []
+if family in ('1', '3') and ip4:
+    hosts.append(('IPv4', ip4))
+if family in ('2', '3') and ip6:
+    hosts.append(('IPv6', ip6))
+if not hosts:
+    raise SystemExit('没有可用的 VPS 公网 IP，无法生成客户端分享链接')
+for client in state['clients']:
+    for label, host in hosts:
+        display_host = f'[{host}]' if ':' in host else host
+        query = urllib.parse.urlencode([
+            ('encryption', 'none'),
+            ('flow', 'xtls-rprx-vision'),
+            ('security', 'reality'),
+            ('sni', domain),
+            ('fp', 'chrome'),
+            ('pbk', state['publicKey']),
+            ('sid', state['shortId']),
+            ('type', 'tcp'),
+        ])
+        remark = client.get('remark') or client.get('email') or 'VLESS'
+        link = f'vless://{client["id"]}@{display_host}:{port}?{query}#{urllib.parse.quote(remark + "-" + label, safe="")}'
+        filename = ''.join(ch if ch.isalnum() or ch in '-_.' else '_' for ch in f'{remark}-{label}')
+        with open(os.path.join(out, filename + '.txt'), 'w', encoding='utf-8') as f:
+            f.write(link + '\n')
+        readme.append(f'{filename}: {link}')
+with open(os.path.join(out, 'README.txt'), 'w', encoding='utf-8') as f:
+    f.write('\n'.join(readme) + '\n')
+PYCODE
+    while IFS= read -r -d '' file; do
+        local link
+        link="$(cat "$file")"
+        qrencode -o "${file%.txt}.png" -s 10 -m 4 -l H "$link"
+        chmod 600 "$file" "${file%.txt}.png"
+    done < <(find "$SHARE_DIR" -maxdepth 1 -type f -name '*.txt' ! -name 'README.txt' -print0)
+    chmod 700 "$SHARE_DIR"
+}
 
-systemctl enable --now vless-reality-update.timer
+main() {
+    check_root_os
+    install_dependencies
+    install -d -m 0700 "$STATE_DIR" "$BACKUP_ROOT" "$SHARE_DIR"
+    TMP_DIR="$(mktemp -d)"
 
-# ------------------------------------------------------------
-# 18. 生成客户端信息
-# ------------------------------------------------------------
+    detect_public_ips
+    collect_inputs
+    verify_dns || fail 'DNS 检查失败。'
+    check_ports
 
-HOST_FOR_LINK="$DOMAIN"
+    backup_xray_state
 
-VLESS_URL="vless://${UUID}@${HOST_FOR_LINK}:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${DOMAIN}&fp=chrome&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&type=tcp&headerType=none#${DOMAIN}"
+    # Nginx and the certificate must be ready before Xray points REALITY at it.
+    create_nginx_http_config
+    issue_certificate
+    create_nginx_tls_config
 
-cat > "$CLIENT_INFO" <<EOF
-================================================
-         VLESS + Vision + REALITY
-================================================
+    install_or_update_xray
+    load_or_create_state
+    reconcile_existing_clients
+    extend_client_state
+    build_xray_config
 
-域名：${DOMAIN}
-VPS IP：${SERVER_IP:-未获取}
+    log '执行 Xray 配置测试...'
+    "$XRAY_BIN" run -test -config "$XRAY_CONFIG_TMP" || fail 'Xray 配置测试失败；安装事务将恢复原有 Xray 文件。'
 
-协议：VLESS
-传输：TCP
-端口：443
-Flow：xtls-rprx-vision
-Security：REALITY
+    id xray >/dev/null 2>&1 || fail '官方安装器没有创建 xray 系统用户；拒绝写入可能无法被服务读取的配置。'
+    install -d -o root -g xray -m 0750 "$(dirname "$XRAY_CONFIG")"
+    install -o root -g xray -m 0640 "$XRAY_CONFIG_TMP" "${XRAY_CONFIG}.new"
+    mv -f "${XRAY_CONFIG}.new" "$XRAY_CONFIG"
 
-SNI：${DOMAIN}
-Fingerprint：chrome
+    systemctl enable xray.service >/dev/null 2>&1 || fail '无法启用 xray.service。'
+    systemctl restart xray.service || fail 'Xray 启动失败；安装事务将恢复旧配置和旧二进制。请检查 journalctl -u xray。'
+    systemctl is-active --quiet xray.service || fail 'Xray 服务未处于 active 状态。'
 
-UUID：${UUID}
-PrivateKey：${PRIVATE_KEY}
-PublicKey：${PUBLIC_KEY}
-ShortID：${SHORT_ID}
+    install_firewall
+    install_update_timer
 
-minClientVer：${MIN_CLIENT_VER}
+    # Record the effective, preserved minimum version for the share bundle.
+    python3 - "$XRAY_CONFIG" "$STATE_FILE" "$TAG4" "$TAG6" <<'PYCODE'
+import json, sys
+cfg = json.load(open(sys.argv[1], encoding='utf-8'))
+state = json.load(open(sys.argv[2], encoding='utf-8'))
+for inbound in cfg.get('inbounds', []):
+    if isinstance(inbound, dict) and inbound.get('tag') in sys.argv[3:]:
+        state['minClientVer'] = inbound.get('streamSettings', {}).get('realitySettings', {}).get('minClientVer', '26.3.27')
+        break
+with open(sys.argv[2], 'w', encoding='utf-8') as f:
+    json.dump(state, f, ensure_ascii=False, indent=2)
+    f.write('\n')
+PYCODE
+    chmod 600 "$STATE_FILE"
+    export_share_links
+    XRAY_COMMITTED=1
 
-REALITY Target：
-${REALITY_TARGET}
+    cat <<EOF
 
-Nginx：
-127.0.0.1:8443
+============================================================
+VLESS + Vision + REALITY（自有网站 self-steal）配置完成
+============================================================
 
-TLS Certificate：
-${CERT_DIR}/fullchain.pem
+连接域名 / REALITY SNI：${CONNECT_DOMAIN}
+REALITY target：${NGINX_TARGET}
+Nginx TLS 回落：127.0.0.1:8443
+TLS 证书：Let's Encrypt ECDSA P-384（HTTP-01）
+监听：TCP ${VLESS_PORT}
+客户端最低版本：$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("minClientVer","26.3.27"))' "$STATE_FILE")
+大陆目的地址拦截：geosite:cn + geoip:cn -> block-cn（仅本项目 VLESS 入站）
+路由解析策略：IPOnDemand
+SSH 防火墙放行：TCP ${SSH_PORT}（不会修改 sshd）
+Let's Encrypt 验证：TCP 80
+UDP 443：完全不检查、不开放、不关闭、不修改
+Xray 自动更新：每周日 04:20，随机延迟 30 分钟
+配置：${XRAY_CONFIG}
+密钥/账号状态：${STATE_FILE}
+分享链接与高纠错 PNG 二维码：${SHARE_DIR}
+安装备份：${BACKUP_DIR}
 
-================================================
-
-VLESS 链接：
-
-${VLESS_URL}
-
-================================================
+请在云厂商安全组放行 TCP 80、TCP 443 和实际 SSH 端口 TCP 10085。
+Cloudflare 必须保持 DNS only（灰云）。脚本不会调用 CF API，也不会修改 DNS 状态。
+大陆拦截只针对经本脚本 VLESS 入站访问中国大陆目的地址的流量，不限制 VPS 自身系统进程。
+防火墙链只放行列出的 TCP 端口并 RETURN 其他流量；不会把 INPUT 默认策略改为 DROP。
+============================================================
 EOF
+}
 
-chmod 600 "$CLIENT_INFO"
-
-# ------------------------------------------------------------
-# 19. 最终检查
-# ------------------------------------------------------------
-
-log "执行最终检查..."
-
-nginx -t || die "Nginx 配置异常"
-
-"$XRAY_BIN" run -test -config "$XRAY_CONFIG" \
-    || die "Xray 配置异常"
-
-systemctl is-active --quiet nginx \
-    || die "Nginx 服务异常"
-
-systemctl is-active --quiet xray \
-    || die "Xray 服务异常"
-
-systemctl is-active --quiet vless-reality-firewall.service \
-    || die "防火墙服务异常"
-
-systemctl is-enabled --quiet vless-reality-update.timer \
-    || die "Xray 自动更新定时器未启用"
-
-systemctl is-enabled --quiet vless-reality-cnip.timer \
-    || die "中国 IP 列表更新定时器未启用"
-
-# ------------------------------------------------------------
-# 20. 输出安装结果
-# ------------------------------------------------------------
-
-echo
-echo "================================================"
-echo "          VLESS REALITY 安装完成"
-echo "================================================"
-
-echo "域名：${DOMAIN}"
-echo "VPS IP：${SERVER_IP:-未获取}"
-echo "Xray：$(/usr/local/bin/xray version | head -n 1)"
-echo "minClientVer：${MIN_CLIENT_VER}"
-
-echo
-echo "===== 服务状态 ====="
-
-systemctl is-active nginx
-systemctl is-active xray
-systemctl is-active vless-reality-firewall.service
-
-echo
-echo "===== IP 集合 ====="
-
-ipset list cnip | grep "Number of entries"
-ipset list cnip6 | grep "Number of entries"
-
-echo
-echo "===== 自动更新 ====="
-
-systemctl is-active vless-reality-update.timer
-systemctl is-active vless-reality-cnip.timer
-
-echo
-echo "===== 客户端配置 ====="
-
-echo "保存位置：${CLIENT_INFO}"
-
-echo "===== 备份位置 ====="
-
-echo "$BACKUP_DIR"
-
-echo "================================================"
-
-echo
-
-cat "$CLIENT_INFO"
-
-log "全部安装完成"
+main "$@"
