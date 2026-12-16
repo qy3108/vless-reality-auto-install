@@ -2,9 +2,9 @@
 set -Eeuo pipefail
 
 # VLESS + Vision + REALITY (self-steal) installer for Debian/Ubuntu + systemd.
-# The REALITY target is this VPS's own Nginx TLS site at 127.0.0.1:8443.
-# Managed Xray inbound tag: one active v4/v6/dual-stack listener at a time.
-# Managed Xray outbound/rules: block-cn + geosite:cn + geoip:cn.
+# REALITY target: this VPS's own Nginx TLS site at 127.0.0.1:8443.
+# One managed IPv4 / IPv6 / dual-stack listener on TCP 443.
+# Managed Xray routing: geosite:cn + geoip:cn -> block-cn.
 # UDP/443 is intentionally not touched.
 
 XRAY_INSTALLER_URL="https://github.com/XTLS/Xray-install/raw/main/install-release.sh"
@@ -32,11 +32,12 @@ NGINX_SSL_ROOT="/etc/nginx/ssl/vless-reality"
 ACME_HOME="/root/.acme.sh"
 ACME_BIN="${ACME_HOME}/acme.sh"
 
-SSH_PORT=10085
+SSH_PORT="${SSH_PORT:-}"
 VLESS_PORT=443
 NGINX_TARGET="127.0.0.1:8443"
 TAG4="vless-reality-v4-in"
 TAG6="vless-reality-v6-in"
+LEGACY_TAG="vless-in"
 
 TMP_DIR=""
 INSTALLER_FILE=""
@@ -51,12 +52,9 @@ CONNECT_DOMAIN=""
 EMAIL=""
 FAMILY=""
 
-log()  { printf '\033[32m[INFO]\033[0m %s
-' "$*"; }
-warn() { printf '\033[33m[WARN]\033[0m %s
-' "$*" >&2; }
-err()  { printf '\033[31m[ERROR]\033[0m %s
-' "$*" >&2; }
+log()  { printf '\033[32m[INFO]\033[0m %s\n' "$*"; }
+warn() { printf '\033[33m[WARN]\033[0m %s\n' "$*" >&2; }
+err()  { printf '\033[31m[ERROR]\033[0m %s\n' "$*" >&2; }
 fail() { err "$*"; exit 1; }
 
 cleanup() {
@@ -85,6 +83,19 @@ ask() {
     fi
 }
 
+normalise_ip() {
+    python3 - "$1" "$2" <<'PYCODE'
+import ipaddress, sys
+try:
+    ip = ipaddress.ip_address(sys.argv[1].strip())
+except ValueError:
+    raise SystemExit(1)
+if ip.version != int(sys.argv[2]) or not ip.is_global:
+    raise SystemExit(1)
+print(ip.compressed)
+PYCODE
+}
+
 valid_domain() {
     python3 - "$1" <<'PYCODE'
 import re, sys
@@ -101,16 +112,8 @@ if len(value.split('.')) < 2 or any(not label.fullmatch(x) for x in value.split(
 PYCODE
 }
 
-valid_ip() {
-    python3 - "$1" "$2" <<'PYCODE'
-import ipaddress, sys
-try:
-    address = ipaddress.ip_address(sys.argv[1])
-except ValueError:
-    raise SystemExit(1)
-if address.version != int(sys.argv[2]) or not address.is_global:
-    raise SystemExit(1)
-PYCODE
+valid_port() {
+    [[ "$1" =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 ))
 }
 
 version_at_least() {
@@ -134,8 +137,7 @@ PYCODE
 xray_version_line() {
     local output
     output="$("$XRAY_BIN" version 2>&1)" || return 1
-    printf '%s' "${output%%$'
-'*}"
+    printf '%s' "${output%%$'\n'*}"
 }
 
 check_root_os() {
@@ -159,11 +161,24 @@ install_dependencies() {
 detect_public_ips() {
     SERVER_IPV4="$(curl -4fsS --connect-timeout 5 --max-time 10 https://api.ipify.org 2>/dev/null || true)"
     SERVER_IPV6="$(curl -6fsS --connect-timeout 5 --max-time 10 https://api64.ipify.org 2>/dev/null || true)"
-    [[ -n "$SERVER_IPV4" ]] && valid_ip "$SERVER_IPV4" 4 || SERVER_IPV4=""
-    [[ -n "$SERVER_IPV6" ]] && valid_ip "$SERVER_IPV6" 6 || SERVER_IPV6=""
+    SERVER_IPV4="$(normalise_ip "$SERVER_IPV4" 4 2>/dev/null || true)"
+    SERVER_IPV6="$(normalise_ip "$SERVER_IPV6" 6 2>/dev/null || true)"
     [[ -n "$SERVER_IPV4" || -n "$SERVER_IPV6" ]] || fail '未检测到 VPS 公网 IPv4 或 IPv6。'
     [[ -n "$SERVER_IPV4" ]] && log "检测到公网 IPv4：$SERVER_IPV4" || warn '未检测到公网 IPv4。'
     [[ -n "$SERVER_IPV6" ]] && log "检测到公网 IPv6：$SERVER_IPV6" || warn '未检测到公网 IPv6。'
+}
+
+detect_ssh_port() {
+    local detected=""
+    if [[ -n "${SSH_CONNECTION:-}" ]]; then
+        detected="${SSH_CONNECTION##* }"
+    fi
+    if ! valid_port "${detected:-}" && command -v sshd >/dev/null 2>&1; then
+        detected="$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2; exit}' || true)"
+    fi
+    detected="${detected:-22}"
+    SSH_PORT="$(ask '确认当前 VPS 的 SSH TCP 端口（脚本不会修改 sshd）' "${SSH_PORT:-$detected}")"
+    valid_port "$SSH_PORT" || fail 'SSH 端口必须是 1–65535。'
 }
 
 collect_inputs() {
@@ -185,7 +200,7 @@ EOF
     if [[ "$FAMILY" == 1 || "$FAMILY" == 3 ]]; then
         [[ -n "$SERVER_IPV4" ]] || fail '当前 VPS 没有检测到公网 IPv4。'
         SERVER_IPV4="$(ask '确认 VPS 公网 IPv4' "$SERVER_IPV4")"
-        valid_ip "$SERVER_IPV4" 4 || fail 'IPv4 地址无效。'
+        SERVER_IPV4="$(normalise_ip "$SERVER_IPV4" 4)" || fail 'IPv4 地址无效。'
     else
         SERVER_IPV4=""
     fi
@@ -193,7 +208,7 @@ EOF
     if [[ "$FAMILY" == 2 || "$FAMILY" == 3 ]]; then
         [[ -n "$SERVER_IPV6" ]] || fail '当前 VPS 没有检测到公网 IPv6。'
         SERVER_IPV6="$(ask '确认 VPS 公网 IPv6' "$SERVER_IPV6")"
-        valid_ip "$SERVER_IPV6" 6 || fail 'IPv6 地址无效。'
+        SERVER_IPV6="$(normalise_ip "$SERVER_IPV6" 6)" || fail 'IPv6 地址无效。'
     else
         SERVER_IPV6=""
     fi
@@ -267,13 +282,11 @@ PYCODE
 
 check_tcp_port() {
     local port="$1" allowed_process="$2" label="$3" listeners
-    listeners="$(ss -H -ltnp 2>/dev/null | awk -v p=":${port}" '$4 ~ (p "$")')"
+    listeners="$(ss -H -ltnp 2>/dev/null | awk -v p=":${port}" '$4 ~ (p "$")' || true)"
     [[ -n "$listeners" ]] || return 0
     if [[ "$allowed_process" == "xray" ]]; then
-        printf '%s
-' "$listeners" | grep -q 'xray' || {
-            printf '%s
-' "$listeners" >&2
+        printf '%s\n' "$listeners" | grep -q 'xray' || {
+            printf '%s\n' "$listeners" >&2
             fail "TCP ${port} 已被非 Xray 服务占用（${label}）；为避免覆盖现有服务，停止。"
         }
         managed_tag_exists || fail "TCP ${port} 虽由 Xray 监听，但没有发现本项目的入站 tag；为避免覆盖，停止。"
@@ -294,11 +307,9 @@ for inbound in cfg.get('inbounds', []):
 PYPORT
         fi
     elif [[ "$allowed_process" == "nginx" ]]; then
-        printf '%s
-' "$listeners" | grep -q 'nginx' || {
-            printf '%s
-' "$listeners" >&2
-            fail "TCP ${port} 已被非 Nginx 服务占用（${label}）；为避免覆盖现有服务，停止。"
+        printf '%s\n' "$listeners" | grep -q 'nginx' || {
+            printf '%s\n' "$listeners" >&2
+            fail "TCP ${port} 已被非 Nginx 服务占用（${label}）；为避免覆盖，停止。"
         }
     fi
 }
@@ -309,29 +320,23 @@ check_ports() {
     local listeners8443
     listeners8443="$(ss -H -ltnp 2>/dev/null | awk '$4 ~ /:8443$/')"
     if [[ -n "$listeners8443" ]]; then
-        printf '%s
-' "$listeners8443" | grep -q 'nginx' \
-            || { printf '%s
-' "$listeners8443" >&2; fail 'TCP 8443 已被非 Nginx 服务占用。'; }
+        printf '%s\n' "$listeners8443" | grep -q 'nginx' \
+            || { printf '%s\n' "$listeners8443" >&2; fail 'TCP 8443 已被非 Nginx 服务占用。'; }
         [[ -f "$NGINX_TLS_CONF" ]] || fail 'TCP 8443 已由 Nginx 监听，但不是本项目现有配置；为避免覆盖，停止。'
     fi
-    if ss -H -ltn 2>/dev/null | awk '{print $4}' | grep -q ':10085$'; then
-        log '检测到 TCP 10085 正在监听。'
+    if ss -H -ltn 2>/dev/null | awk '{print $4}' | grep -q ":${SSH_PORT}$"; then
+        log "检测到 TCP ${SSH_PORT} 正在监听。"
     else
-        warn '未检测到 TCP 10085 监听；脚本只放行防火墙，不会修改 sshd 配置。请确认 SSH 实际端口。'
+        warn "未检测到 TCP ${SSH_PORT} 监听；脚本只在防火墙链中放行该端口，不会修改 sshd 配置。"
     fi
 }
 
 create_nginx_http_config() {
-    local candidate listen_block
+    local listen_block candidate
     case "$FAMILY" in
-        1) listen_block=$'    listen 0.0.0.0:80;
-' ;;
-        2) listen_block=$'    listen [::]:80;
-' ;;
-        3) listen_block=$'    listen 0.0.0.0:80;
-    listen [::]:80;
-' ;;
+        1) listen_block=$'    listen 0.0.0.0:80;\n' ;;
+        2) listen_block=$'    listen [::]:80 ipv6only=on;\n' ;;
+        3) listen_block=$'    listen 0.0.0.0:80;\n    listen [::]:80 ipv6only=on;\n' ;;
         *) fail '内部错误：未选择有效的地址族。' ;;
     esac
     while IFS= read -r -d '' candidate; do
@@ -340,6 +345,7 @@ create_nginx_http_config() {
             fail "其他 Nginx 配置文件可能已经使用域名 ${CONNECT_DOMAIN}：${candidate}。请先检查冲突，脚本不会覆盖它。"
         fi
     done < <(find -L /etc/nginx -type f \( -name '*.conf' -o -path '*/sites-enabled/*' \) -print0 2>/dev/null)
+
     install -d -m 0755 "$NGINX_ROOT/.well-known/acme-challenge"
     cat > "$NGINX_ACME_CONF" <<EOF
 # Managed by vless-reality-auto-install.sh. HTTP-01 only.
@@ -425,7 +431,7 @@ server {
 }
 EOF
     if [[ ! -s "${NGINX_ROOT}/index.html" ]]; then
-        cat > "${NGINX_ROOT}/index.html" <<EOF
+        cat > "${NGINX_ROOT}/index.html" <<'EOF'
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Welcome</title></head>
 <body><main><h1>Welcome</h1><p>The site is running normally.</p></main></body></html>
@@ -436,10 +442,13 @@ EOF
     systemctl reload nginx.service
     ss -H -ltn 2>/dev/null | awk '$4 ~ /127\.0\.0\.1:8443$/ {found=1} END {exit !found}' \
         || fail 'Nginx 没有在 127.0.0.1:8443 监听。'
+    curl -kfsS --resolve "${CONNECT_DOMAIN}:8443:127.0.0.1" \
+        "https://${CONNECT_DOMAIN}:8443/" >/dev/null \
+        || fail '本机 Nginx TLS 网站测试失败。'
 }
 
 backup_xray_state() {
-    local stamp
+    local stamp path base
     stamp="$(date +%Y%m%d-%H%M%S)"
     install -d -m 0700 "$BACKUP_ROOT"
     BACKUP_DIR="$(mktemp -d "${BACKUP_ROOT}/install-${stamp}.XXXXXX")"
@@ -449,10 +458,22 @@ backup_xray_state() {
     [[ -d "$XRAY_ASSET_DIR" ]] && cp -a "$XRAY_ASSET_DIR" "$BACKUP_DIR/share.before" || : > "$BACKUP_DIR/no-share.before"
     [[ -f "$STATE_FILE" ]] && cp -a "$STATE_FILE" "$BACKUP_DIR/state.json.before" || : > "$BACKUP_DIR/no-state.before"
     [[ -d "$SHARE_DIR" ]] && cp -a "$SHARE_DIR" "$BACKUP_DIR/share-links.before" || : > "$BACKUP_DIR/no-share-links.before"
+
+    mkdir -p "$BACKUP_DIR/systemd"
+    for path in /etc/systemd/system/xray.service /etc/systemd/system/xray@.service \
+                /etc/systemd/system/xray.service.d /etc/systemd/system/xray@.service.d; do
+        base="${path##*/}"
+        if [[ -e "$path" ]]; then
+            cp -a "$path" "$BACKUP_DIR/systemd/${base}.before"
+        else
+            : > "$BACKUP_DIR/systemd/${base}.absent"
+        fi
+    done
     systemctl is-active --quiet xray.service && XRAY_WAS_ACTIVE=1 || XRAY_WAS_ACTIVE=0
 }
 
 restore_xray_state() {
+    local path base
     [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]] || return 0
     err '正在尝试恢复安装前的 Xray 文件。'
     systemctl stop xray.service >/dev/null 2>&1 || true
@@ -462,8 +483,6 @@ restore_xray_state() {
         rm -f "$XRAY_BIN"
     fi
     if [[ -f "$BACKUP_DIR/config.json.before" ]]; then
-        # Preserve original owner/mode as well as contents on rollback; the
-        # official installer may not have created the xray group if it failed.
         install -d "$(dirname "$XRAY_CONFIG")"
         cp -a "$BACKUP_DIR/config.json.before" "$XRAY_CONFIG"
     elif [[ -f "$BACKUP_DIR/no-config.before" ]]; then
@@ -486,6 +505,15 @@ restore_xray_state() {
     elif [[ -f "$BACKUP_DIR/no-share-links.before" ]]; then
         rm -rf "$SHARE_DIR"
     fi
+
+    for path in /etc/systemd/system/xray.service /etc/systemd/system/xray@.service \
+                /etc/systemd/system/xray.service.d /etc/systemd/system/xray@.service.d; do
+        base="${path##*/}"
+        rm -rf "$path"
+        if [[ -e "$BACKUP_DIR/systemd/${base}.before" ]]; then
+            cp -a "$BACKUP_DIR/systemd/${base}.before" "$path"
+        fi
+    done
     systemctl daemon-reload >/dev/null 2>&1 || true
     if [[ "$XRAY_WAS_ACTIVE" -eq 1 ]]; then
         systemctl restart xray.service >/dev/null 2>&1 || true
@@ -499,11 +527,17 @@ install_or_update_xray() {
     INSTALLER_FILE="${TMP_DIR}/install-release.sh"
     curl -fL --retry 3 --connect-timeout 10 "$XRAY_INSTALLER_URL" -o "$INSTALLER_FILE"
     chmod 700 "$INSTALLER_FILE"
+
     XRAY_CHANGED=1
-    bash "$INSTALLER_FILE" install --without-geodata --manually-restart-later
+    local -a args
+    args=(install --without-geodata --manually-restart-later)
+    # Preserve an existing systemd unit and its customisations on upgrades.
+    [[ -f /etc/systemd/system/xray.service ]] && args+=(--no-update-service)
+    bash "$INSTALLER_FILE" "${args[@]}"
     [[ -x "$XRAY_BIN" ]] || fail '官方安装器完成后没有找到 /usr/local/bin/xray。'
-    # The official installer may enable/start the service on first install.
-    # Stop it until the completed config has passed xray run -test.
+
+    # The official installer may start a first-install service; stop it until
+    # the completed config has passed xray run -test.
     systemctl stop xray.service >/dev/null 2>&1 || true
     local version_line
     version_line="$(xray_version_line)" || fail '无法读取 Xray 版本。'
@@ -535,6 +569,14 @@ PYCODE
     if managed_tag_exists; then
         fail '发现已有本项目 inbound tag，但缺少 state.json。为避免丢失原 UUID/密钥，请先恢复 /root/vless-reality/state.json。'
     fi
+    if [[ -s "$XRAY_CONFIG" ]] && python3 - "$XRAY_CONFIG" "$LEGACY_TAG" <<'PYCODE'
+import json, sys
+cfg = json.load(open(sys.argv[1], encoding='utf-8'))
+raise SystemExit(0 if any(isinstance(x, dict) and x.get('tag') == sys.argv[2] for x in cfg.get('inbounds', [])) else 1)
+PYCODE
+    then
+        fail "发现旧版 tag=${LEGACY_TAG}。当前脚本不会自动迁移旧版节点身份；请先备份并执行专门迁移，避免更换 UUID/REALITY 密钥。"
+    fi
 
     log '首次生成 REALITY X25519 密钥与 shortId。'
     "$XRAY_BIN" x25519 > "${TMP_DIR}/x25519.txt" 2>&1 \
@@ -551,7 +593,7 @@ for line in text.splitlines():
     value = m.group(2)
     if key in ('privatekey', 'private'):
         values['privateKey'] = value
-    elif key in ('password', 'publickey', 'public'):
+    elif key in ('password', 'passwordpublickey', 'publickey', 'public'):
         values['publicKey'] = value
 if not values.get('privateKey') or not values.get('publicKey'):
     raise SystemExit('无法解析 xray x25519 的 PrivateKey / Password(PublicKey) 输出')
@@ -573,7 +615,7 @@ try:
 except Exception:
     raise SystemExit(0)
 state = json.load(open(state_path, encoding='utf-8'))
-ids = {c.get('id') for c in state['clients']}
+ids = {c.get('id') for c in state['clients'] if isinstance(c, dict)}
 for inbound in cfg.get('inbounds', []):
     if not isinstance(inbound, dict) or inbound.get('tag') not in tags:
         continue
@@ -661,6 +703,8 @@ for item in state['clients']:
 
 managed_tags = {tag4, tag6}
 old_minimums = [baseline_tuple]
+if state.get('minClientVer'):
+    old_minimums.append(version_tuple(state['minClientVer'], 'state.json minClientVer'))
 for inbound in cfg['inbounds']:
     if isinstance(inbound, dict) and inbound.get('tag') in managed_tags:
         if inbound.get('protocol') != 'vless':
@@ -679,6 +723,7 @@ base_stream = {
     'realitySettings': {
         'show': False,
         'target': '127.0.0.1:8443',
+        'xver': 0,
         'serverNames': [domain],
         'privateKey': state['privateKey'],
         'shortIds': [state['shortId']],
@@ -686,12 +731,13 @@ base_stream = {
     },
 }
 
-# Xray treats the wildcard '::' listener as dual-stack by default. Do not
-# create two same-port listeners for IPv4+IPv6; use one listener instead.
 active_tag = tag6 if family == '2' else tag4
 listen = '::' if family in ('2', '3') else '0.0.0.0'
 if family == '2':
     base_stream['sockopt'] = {'v6only': True}
+elif family == '3':
+    # Explicitly request dual-stack rather than relying on the host sysctl.
+    base_stream['sockopt'] = {'v6only': False}
 
 found_by_tag = {}
 for tag in managed_tags:
@@ -701,7 +747,6 @@ for tag in managed_tags:
     if found:
         found_by_tag[tag] = found[0]
 
-# Remove the stale managed inbound (for example when switching IPv4/IPv6 mode).
 cfg['inbounds'] = [item for item in cfg['inbounds']
                    if not (isinstance(item, dict) and item.get('tag') in managed_tags and item.get('tag') != active_tag)]
 item = {
@@ -711,28 +756,28 @@ item = {
     'protocol': 'vless',
     'settings': {'clients': copy.deepcopy(clients), 'decryption': 'none'},
     'streamSettings': copy.deepcopy(base_stream),
+    'sniffing': {
+        'enabled': True,
+        'destOverride': ['http', 'tls', 'quic'],
+        'routeOnly': True,
+    },
 }
 if active_tag in found_by_tag:
-    old_index = found_by_tag[active_tag]
-    # Recalculate after a possible removal of an earlier stale inbound.
     current_index = next(i for i, old in enumerate(cfg['inbounds'])
                          if isinstance(old, dict) and old.get('tag') == active_tag)
     cfg['inbounds'][current_index] = item
 else:
     cfg['inbounds'].append(item)
 
-# Fresh Xray installations may have no normal outbound. Add a direct default
-# only when there is no other usable outbound besides this project's blackhole.
-non_block_outbounds = [item for item in cfg['outbounds'] if isinstance(item, dict) and item.get('tag') != 'block-cn']
+non_block_outbounds = [x for x in cfg['outbounds'] if isinstance(x, dict) and x.get('tag') != 'block-cn']
 if not non_block_outbounds:
-    direct = next((item for item in cfg['outbounds'] if isinstance(item, dict) and item.get('tag') == 'direct'), None)
+    direct = next((x for x in cfg['outbounds'] if isinstance(x, dict) and x.get('tag') == 'direct'), None)
     if direct is None:
         cfg['outbounds'].insert(0, {'tag': 'direct', 'protocol': 'freedom', 'settings': {}})
     elif direct.get('protocol') != 'freedom':
         raise SystemExit('现有 direct outbound 不是 freedom，拒绝覆盖')
 
-# Add/update only the reserved block-cn outbound.
-block_outbounds = [i for i, item in enumerate(cfg['outbounds']) if isinstance(item, dict) and item.get('tag') == 'block-cn']
+block_outbounds = [i for i, x in enumerate(cfg['outbounds']) if isinstance(x, dict) and x.get('tag') == 'block-cn']
 if len(block_outbounds) > 1:
     raise SystemExit('发现多个 block-cn outbound，拒绝猜测哪个由本项目管理')
 block = {'tag': 'block-cn', 'protocol': 'blackhole', 'settings': {}}
@@ -740,10 +785,8 @@ if block_outbounds:
     old = cfg['outbounds'][block_outbounds[0]]
     if old.get('protocol') != 'blackhole':
         raise SystemExit('现有 block-cn outbound 不是 blackhole，拒绝覆盖')
-    # Keep the project's blackhole outbound last so it cannot become the
-    # implicit default for traffic not matched by a routing rule.
-    cfg['outbounds'] = [item for item in cfg['outbounds']
-                        if not (isinstance(item, dict) and item.get('tag') == 'block-cn')]
+    cfg['outbounds'] = [x for x in cfg['outbounds']
+                        if not (isinstance(x, dict) and x.get('tag') == 'block-cn')]
     cfg['outbounds'].append(block)
 else:
     cfg['outbounds'].append(block)
@@ -756,30 +799,27 @@ if routing.get('script'):
 strategy = routing.get('domainStrategy', 'AsIs')
 if strategy not in (None, '', 'AsIs', 'IPIfNonMatch', 'IPOnDemand'):
     raise SystemExit(f'不支持当前 routing.domainStrategy：{strategy}')
-# IPOnDemand ensures the geoip rule can resolve domain destinations to IPs.
 routing['domainStrategy'] = 'IPOnDemand'
 rules = routing.setdefault('rules', [])
 if not isinstance(rules, list):
     raise SystemExit('现有 routing.rules 不是数组，拒绝修改')
 
-# Remove only prior project-owned CN rules, leaving every unrelated rule intact.
 def is_our_cn_rule(rule):
     if not isinstance(rule, dict) or rule.get('outboundTag') != 'block-cn':
         return False
     tags = rule.get('inboundTag', []) or []
     if isinstance(tags, str):
         tags = [tags]
-    if not isinstance(tags, list):
-        return False
     domains = rule.get('domain') or []
     ips = rule.get('ip') or []
     if isinstance(domains, str):
         domains = [domains]
     if isinstance(ips, str):
         ips = [ips]
-    if not isinstance(domains, list) or not isinstance(ips, list):
+    if not isinstance(tags, list) or not isinstance(domains, list) or not isinstance(ips, list):
         return False
     return bool(tags) and set(tags).issubset(managed_tags) and ('geosite:cn' in domains or 'geoip:cn' in ips)
+
 rules = [rule for rule in rules if not is_our_cn_rule(rule)]
 cn_rules = [
     {'type': 'field', 'inboundTag': [active_tag], 'domain': ['geosite:cn'], 'outboundTag': 'block-cn'},
@@ -798,10 +838,22 @@ PYCODE
 }
 
 install_firewall() {
-    log '安装独立 iptables 链：放行 TCP 10085/80/443，阻断 ping；不改动 UDP 443。'
+    log "安装独立 iptables 链：放行 TCP ${SSH_PORT}/80/443，阻断 ping；不修改 UDP 443。"
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+        fail '检测到 UFW 正在运行。为避免绕过或破坏现有防火墙，请先明确统一防火墙管理方式。'
+    fi
+    if systemctl is-active --quiet firewalld.service 2>/dev/null; then
+        fail '检测到 firewalld 正在运行。为避免与 iptables 规则冲突，请先明确统一防火墙管理方式。'
+    fi
+    printf '%s\n' "$SSH_PORT" > "${STATE_DIR}/ssh-port"
+    chmod 600 "${STATE_DIR}/ssh-port"
     cat > "$FW_SCRIPT" <<'FW'
 #!/usr/bin/env bash
 set -euo pipefail
+SSH_PORT_FILE=/root/vless-reality/ssh-port
+[[ -s "$SSH_PORT_FILE" ]] || { echo 'SSH port file missing' >&2; exit 1; }
+SSH_PORT="$(cat "$SSH_PORT_FILE")"
+[[ "$SSH_PORT" =~ ^[0-9]+$ ]] && (( SSH_PORT >= 1 && SSH_PORT <= 65535 )) || { echo 'Invalid SSH port' >&2; exit 1; }
 apply_family() {
     local bin="$1" chain="VLESS_REALITY_IN"
     command -v "$bin" >/dev/null 2>&1 || { [[ "$bin" == ip6tables ]] && return 0; echo "$bin not found" >&2; return 1; }
@@ -815,17 +867,20 @@ apply_family() {
         fi
     fi
     "$bin" -F "$chain"
-    "$bin" -A "$chain" -p tcp --dport 10085 -m comment --comment 'vless-reality-ssh-10085' -j ACCEPT
+    "$bin" -A "$chain" -p tcp --dport "$SSH_PORT" -m comment --comment 'vless-reality-ssh' -j ACCEPT
     "$bin" -A "$chain" -p tcp --dport 80 -m comment --comment 'vless-reality-acme-http-80' -j ACCEPT
     "$bin" -A "$chain" -p tcp --dport 443 -m comment --comment 'vless-reality-tcp-443' -j ACCEPT
     "$bin" -A "$chain" -m comment --comment 'vless-reality-managed-chain-v3' -j RETURN
-    "$bin" -C INPUT -j "$chain" 2>/dev/null || "$bin" -I INPUT 1 -j "$chain"
+    # Append the jump so pre-existing explicit deny/allow rules retain priority.
+    # The chain only explicitly accepts these TCP ports; all other packets
+    # RETURN to the existing INPUT rules and policy (it does not set DROP).
+    "$bin" -C INPUT -j "$chain" 2>/dev/null || "$bin" -A INPUT -j "$chain"
     if [[ "$bin" == iptables ]]; then
         "$bin" -C INPUT -p icmp --icmp-type echo-request -m comment --comment 'vless-reality-drop-ping' -j DROP 2>/dev/null || \
-            "$bin" -I INPUT 2 -p icmp --icmp-type echo-request -m comment --comment 'vless-reality-drop-ping' -j DROP
+            "$bin" -I INPUT 1 -p icmp --icmp-type echo-request -m comment --comment 'vless-reality-drop-ping' -j DROP
     else
         "$bin" -C INPUT -p ipv6-icmp --icmpv6-type echo-request -m comment --comment 'vless-reality-drop-ping6' -j DROP 2>/dev/null || \
-            "$bin" -I INPUT 2 -p ipv6-icmp --icmpv6-type echo-request -m comment --comment 'vless-reality-drop-ping6' -j DROP
+            "$bin" -I INPUT 1 -p ipv6-icmp --icmpv6-type echo-request -m comment --comment 'vless-reality-drop-ping6' -j DROP
     fi
 }
 apply_family iptables
@@ -886,19 +941,22 @@ rollback() {
     fi
     if [[ "$WAS_ACTIVE" == 1 ]]; then
         systemctl start xray.service >/dev/null 2>&1 || true
+    else
+        systemctl stop xray.service >/dev/null 2>&1 || true
     fi
 }
 curl -fL --retry 3 --connect-timeout 10 "$INSTALLER_URL" -o "$TMP/install-release.sh"
 chmod 700 "$TMP/install-release.sh"
-if ! bash "$TMP/install-release.sh" install --without-geodata --manually-restart-later; then
+ARGS=(install --without-geodata --manually-restart-later)
+[[ -f /etc/systemd/system/xray.service ]] && ARGS+=(--no-update-service)
+if ! bash "$TMP/install-release.sh" "${ARGS[@]}"; then
     rollback; exit 1
 fi
 if ! bash "$TMP/install-release.sh" update-geodata; then
     rollback; exit 1
 fi
 VERSION_OUTPUT="$("$XRAY_BIN" version 2>&1)" || { rollback; exit 1; }
-VERSION_LINE="${VERSION_OUTPUT%%$'
-'*}"
+VERSION_LINE="${VERSION_OUTPUT%%$'\n'*}"
 python3 - "$VERSION_LINE" "$MIN_VERSION" <<'PYVER' || { rollback; exit 1; }
 import re, sys
 
@@ -925,6 +983,7 @@ echo "Xray update successful: $VERSION_LINE"
 echo "Backup kept at: $BACKUP"
 UPD
     chmod 700 "$UPDATE_SCRIPT"
+
     cat > "$UPDATE_SERVICE" <<EOF
 [Unit]
 Description=Weekly Xray-core and Geo data update (VLESS REALITY)
@@ -999,6 +1058,7 @@ PYCODE
         qrencode -o "${file%.txt}.png" -s 10 -m 4 -l H "$link"
         chmod 600 "$file" "${file%.txt}.png"
     done < <(find "$SHARE_DIR" -maxdepth 1 -type f -name '*.txt' ! -name 'README.txt' -print0)
+    chmod 600 "$SHARE_DIR/README.txt"
     chmod 700 "$SHARE_DIR"
 }
 
@@ -1009,8 +1069,9 @@ main() {
     TMP_DIR="$(mktemp -d)"
 
     detect_public_ips
+    detect_ssh_port
     collect_inputs
-    verify_dns || fail 'DNS 检查失败。'
+    verify_dns
     check_ports
 
     backup_xray_state
@@ -1081,7 +1142,7 @@ Xray 自动更新：每周日 04:20，随机延迟 30 分钟
 分享链接与高纠错 PNG 二维码：${SHARE_DIR}
 安装备份：${BACKUP_DIR}
 
-请在云厂商安全组放行 TCP 80、TCP 443 和实际 SSH 端口 TCP 10085。
+请在云厂商安全组放行 TCP 80、TCP 443 和实际 SSH 端口 TCP ${SSH_PORT}。
 Cloudflare 必须保持 DNS only（灰云）。脚本不会调用 CF API，也不会修改 DNS 状态。
 大陆拦截只针对经本脚本 VLESS 入站访问中国大陆目的地址的流量，不限制 VPS 自身系统进程。
 防火墙链只放行列出的 TCP 端口并 RETURN 其他流量；不会把 INPUT 默认策略改为 DROP。
