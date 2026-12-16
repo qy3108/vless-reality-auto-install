@@ -3,7 +3,6 @@ set -Eeuo pipefail
 
 # VLESS + REALITY + Vision installer for Debian/Ubuntu systemd VPS.
 # This script manages only its tagged Xray inbounds and its own iptables chains.
-SCRIPT_VERSION="3.0.2"
 XRAY_INSTALLER_URL="https://github.com/XTLS/Xray-install/raw/main/install-release.sh"
 XRAY_BIN="/usr/local/bin/xray"
 XRAY_CONFIG="/usr/local/etc/xray/config.json"
@@ -68,7 +67,7 @@ TMP_DIR="$(mktemp -d /tmp/vless-reality.XXXXXX)"
 
 cat <<EOF
 ============================================================
- VLESS + REALITY + Vision 自动安装 / 增量配置  v${SCRIPT_VERSION}
+ VLESS + REALITY + Vision 自动安装 / 增量配置
 ============================================================
 固定参数：TCP ${VLESS_PORT} / VLESS + REALITY + Vision
 客户端连接地址：VPS 公网 IP；SNI：你自己的 CF 二级域名
@@ -371,14 +370,21 @@ PYCHK
   "$XRAY_BIN" x25519 > "$TMP_DIR/x25519.txt" 2>&1 || { cat "$TMP_DIR/x25519.txt" >&2; fail 'xray x25519 执行失败。'; }
   python3 - "$TMP_DIR/x25519.txt" "$STATE_FILE" <<'PY'
 import json,re,secrets,sys
-text=open(sys.argv[1],encoding='utf-8',errors='replace').read(); vals={}
+text=open(sys.argv[1],encoding='utf-8',errors='replace').read(); vals={}; labels=[]
 for line in text.splitlines():
- m=re.match(r'\s*([^:]+):\s*(\S+)\s*$',line)
- if m:
-  k=re.sub(r'[^a-z]','',m.group(1).lower()); v=m.group(2)
-  if k in ('privatekey','private'): vals['privateKey']=v
-  elif k in ('password','publickey','public'): vals['publicKey']=v
-if not vals.get('privateKey') or not vals.get('publicKey'): raise SystemExit('无法解析 xray x25519 的 PrivateKey/Password(PublicKey) 输出')
+ if ':' not in line: continue
+ label,value=line.split(':',1)
+ label=re.sub(r'[^a-z]','',label.strip().lower())
+ value=value.strip()
+ if not value: continue
+ labels.append(label)
+ if label in ('privatekey','private'):
+  vals['privateKey']=value
+ elif label in ('password','passwordpublickey','publickey','public') or label.startswith('password'):
+  vals['publicKey']=value
+if not vals.get('privateKey') or not vals.get('publicKey'):
+ found=', '.join(labels) if labels else '无可识别字段'
+ raise SystemExit(f'无法解析 xray x25519 密钥输出；识别到的字段：{found}。请保留此信息以便排查，不要粘贴密钥内容。')
 vals.update(shortId=secrets.token_hex(8),clients=[])
 with open(sys.argv[2],'w') as f: json.dump(vals,f,indent=2); f.write('\n')
 PY
