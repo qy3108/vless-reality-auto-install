@@ -348,7 +348,7 @@ curl -fL --retry 3 --connect-timeout 10 "$XRAY_INSTALLER_URL" -o "$TMP_DIR/insta
 chmod 700 "$TMP_DIR/install-release.sh"
 if [[ ! -x "$XRAY_BIN" ]] || ! systemctl cat xray.service >/dev/null 2>&1; then
     log '安装 / 补齐 Xray-core 与 systemd 服务...'
-    bash "$TMP_DIR/install-release.sh" install --no-update-service
+    bash "$TMP_DIR/install-release.sh" install --no-update-service --manually-restart-later
 fi
 [[ -x "$XRAY_BIN" ]] || fail 'Xray 安装后未找到 /usr/local/bin/xray。'
 
