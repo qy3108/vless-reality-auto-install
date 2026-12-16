@@ -32,6 +32,7 @@ UPDATE_TIMER='/etc/systemd/system/vless-reality-xray-update.timer'
 TAG4='vless-reality-v4-in'
 TAG6='vless-reality-v6-in'
 LEGACY_TAG='vless-in'
+EGRESS_TAG='vless-reality-fixed-egress'
 VLESS_PORT=443
 NGINX_TARGET='127.0.0.1:8443'
 
@@ -44,9 +45,12 @@ SSH_PORT=''
 SERVER_IPV4=''
 SERVER_IPV6=''
 FAMILY=''
+EGRESS_FAMILY=''
+EGRESS_STRATEGY=''
 DOMAIN=''
 EMAIL=''
 ACTIVE_TAG=''
+XRAY_CONFIG_TMP=''
 
 log()  { printf '\033[32m[INFO]\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m[WARN]\033[0m %s\n' "$*" >&2; }
@@ -76,33 +80,42 @@ ask() {
     fi
 }
 
-valid_port() { [[ "$1" =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
+valid_port() { [[ "${1:-}" =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
+
 normalise_ip() {
     python3 - "$1" "$2" <<'PY'
 import ipaddress,sys
-try: ip=ipaddress.ip_address(sys.argv[1].strip())
-except ValueError: raise SystemExit(1)
-if ip.version != int(sys.argv[2]) or not ip.is_global: raise SystemExit(1)
+try:
+    ip=ipaddress.ip_address(sys.argv[1].strip())
+except ValueError:
+    raise SystemExit(1)
+if ip.version != int(sys.argv[2]) or not ip.is_global:
+    raise SystemExit(1)
 print(ip.compressed)
 PY
 }
+
 valid_domain() {
     python3 - "$1" <<'PY'
 import re,sys
 s=sys.argv[1].strip().rstrip('.')
-try: s=s.encode('idna').decode('ascii')
-except Exception: raise SystemExit(1)
+try:
+    s=s.encode('idna').decode('ascii')
+except Exception:
+    raise SystemExit(1)
 label=re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$')
 raise SystemExit(0 if len(s)<=253 and len(s.split('.'))>=2 and all(label.fullmatch(x) for x in s.split('.')) else 1)
 PY
 }
+
 version_at_least() {
     python3 - "$1" "$2" <<'PY'
 import re,sys
 def v(s):
- m=re.search(r'(\d+)\.(\d+)\.(\d+)',s)
- if not m: raise SystemExit(2)
- return tuple(map(int,m.groups()))
+    m=re.search(r'(\d+)\.(\d+)\.(\d+)',s)
+    if not m:
+        raise SystemExit(2)
+    return tuple(map(int,m.groups()))
 raise SystemExit(0 if v(sys.argv[1])>=v(sys.argv[2]) else 1)
 PY
 }
@@ -118,7 +131,7 @@ check_system() {
     (( EUID == 0 )) || die '请使用 root 运行。'
     [[ -r /etc/os-release ]] || die '无法识别操作系统。'
     . /etc/os-release
-    [[ "${ID:-}" == debian || "${ID:-}" == ubuntu || "${ID_LIKE:-}" == *debian* ]] || die '仅支持 Debian / Ubuntu。'
+    [[ "${ID:-}" == debian || "${ID:-}" == ubuntu || " ${ID_LIKE:-} " == *' debian '* ]] || die '仅支持 Debian / Ubuntu。'
     command -v systemctl >/dev/null 2>&1 || die '需要 systemd。'
 }
 
@@ -165,14 +178,37 @@ collect_inputs() {
 EOF
     FAMILY="$(ask '选择 1/2/3' "$default_family")"
     case "$FAMILY" in 1|2|3) ;; *) die '只能选择 1、2 或 3。' ;; esac
+
     if [[ "$FAMILY" == 1 || "$FAMILY" == 3 ]]; then
         [[ -n "$SERVER_IPV4" ]] || die 'VPS 没有公网 IPv4。'
         SERVER_IPV4="$(normalise_ip "$(ask '确认 VPS 公网 IPv4' "$SERVER_IPV4")" 4)" || die 'IPv4 无效。'
-    else SERVER_IPV4=''; fi
+    else
+        SERVER_IPV4=''
+    fi
     if [[ "$FAMILY" == 2 || "$FAMILY" == 3 ]]; then
         [[ -n "$SERVER_IPV6" ]] || die 'VPS 没有公网 IPv6。'
         SERVER_IPV6="$(normalise_ip "$(ask '确认 VPS 公网 IPv6' "$SERVER_IPV6")" 6)" || die 'IPv6 无效。'
-    else SERVER_IPV6=''; fi
+    else
+        SERVER_IPV6=''
+    fi
+
+    case "$FAMILY" in
+        1) EGRESS_FAMILY=4 ;;
+        2) EGRESS_FAMILY=6 ;;
+        3)
+            cat <<'EOF'
+
+双栈模式下，VLESS 连接目标网站时固定使用哪一种出站地址族？
+  4) 固定 IPv4（默认）
+  6) 固定 IPv6
+
+EOF
+            EGRESS_FAMILY="$(ask '选择 VLESS 固定出站地址族 4/6' '4')"
+            [[ "$EGRESS_FAMILY" == 4 || "$EGRESS_FAMILY" == 6 ]] || die '双栈出站只能选择 4 或 6。'
+            [[ "$EGRESS_FAMILY" == 4 && -n "$SERVER_IPV4" ]] || [[ "$EGRESS_FAMILY" == 6 && -n "$SERVER_IPV6" ]] || die '所选出站地址族没有对应公网地址。'
+            ;;
+    esac
+    [[ "$EGRESS_FAMILY" == 4 ]] && EGRESS_STRATEGY='ForceIPv4' || EGRESS_STRATEGY='ForceIPv6'
 
     DOMAIN="$(ask '输入 CF 二级域名/SNI（必须 DNS only 灰云）')"
     DOMAIN="${DOMAIN,,}"; DOMAIN="${DOMAIN%.}"
@@ -188,22 +224,27 @@ verify_dns() {
 import socket,sys
 name,fam,ip4,ip6=sys.argv[1:]
 def resolve(af):
- try:return {x[4][0].split('%')[0] for x in socket.getaddrinfo(name,None,af,socket.SOCK_STREAM)}
- except OSError:return set()
+    try:
+        return {x[4][0].split('%')[0] for x in socket.getaddrinfo(name,None,af,socket.SOCK_STREAM)}
+    except OSError:
+        return set()
 a=resolve(socket.AF_INET); aaaa=resolve(socket.AF_INET6)
 print('A    :',', '.join(sorted(a)) or '无')
 print('AAAA :',', '.join(sorted(aaaa)) or '无')
-if fam in ('1','3') and a!={ip4}: raise SystemExit('A 记录必须只指向 VPS IPv4')
-if fam in ('2','3') and aaaa!={ip6}: raise SystemExit('AAAA 记录必须只指向 VPS IPv6')
-if fam=='1' and aaaa: raise SystemExit('IPv4 模式请删除 AAAA 记录或选择双栈')
-if fam=='2' and a: raise SystemExit('IPv6 模式请删除 A 记录或选择双栈')
+if fam in ('1','3') and a!={ip4}:
+    raise SystemExit('A 记录必须只指向 VPS IPv4')
+if fam in ('2','3') and aaaa!={ip6}:
+    raise SystemExit('AAAA 记录必须只指向 VPS IPv6')
+if fam=='1' and aaaa:
+    raise SystemExit('IPv4 模式请删除 AAAA 记录或选择双栈')
+if fam=='2' and a:
+    raise SystemExit('IPv6 模式请删除 A 记录或选择双栈')
 PY
 }
 
 preflight() {
-    local p
+    local p line
     for p in 80 443 8443; do
-        local line
         line="$(ss -H -ltnp 2>/dev/null | awk -v p=":$p" '$4 ~ (p "$")' || true)"
         [[ -z "$line" ]] && continue
         if [[ "$p" == 80 || "$p" == 8443 ]]; then
@@ -218,16 +259,20 @@ preflight() {
 import json,sys
 c=json.load(open(sys.argv[1])); tags=set(sys.argv[2:])
 items=[x for x in c.get('inbounds',[]) if isinstance(x,dict) and int(x.get('port',0))==443]
-if not items or any(x.get('tag') not in tags for x in items): raise SystemExit(1)
+if not items or any(x.get('tag') not in tags for x in items):
+    raise SystemExit(1)
 PY
         fi
     done
     if [[ -s "$XRAY_CONFIG" ]]; then
         if python3 - "$XRAY_CONFIG" "$LEGACY_TAG" <<'PY'
 import json,sys
-c=json.load(open(sys.argv[1])); raise SystemExit(0 if any(isinstance(x,dict) and x.get('tag')==sys.argv[2] for x in c.get('inbounds',[])) else 1)
+c=json.load(open(sys.argv[1]))
+raise SystemExit(0 if any(isinstance(x,dict) and x.get('tag')==sys.argv[2] for x in c.get('inbounds',[])) else 1)
 PY
-        then die "发现旧版 tag=${LEGACY_TAG}。为避免更换节点身份，请先单独迁移旧配置。"; fi
+        then
+            die "发现旧版 tag=${LEGACY_TAG}。为避免更换节点身份，请先单独迁移旧配置。"
+        fi
     fi
     log "SSH TCP ${SSH_PORT} 将加入防火墙放行链；脚本不会修改 sshd。"
 }
@@ -255,13 +300,9 @@ restore_xray() {
     [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]] || return 0
     err '恢复安装前的 Xray 文件。'
     systemctl stop xray.service >/dev/null 2>&1 || true
-    # Restore the executable with its original mode and owner. Do not restore
-    # Xray as 0600: that would remove its execute bit and break the service.
     if [[ -f "$BACKUP_DIR/xray.before" ]]; then
         install -d "$(dirname "$XRAY_BIN")"
         cp -a "$BACKUP_DIR/xray.before" "$XRAY_BIN"
-        # Older failed runs may have saved a valid ELF binary without execute bits.
-        # Restore a usable executable mode while preserving its contents/owner.
         chmod 0755 "$XRAY_BIN" || warn "无法恢复 Xray 可执行权限：$XRAY_BIN"
     elif [[ -f "$BACKUP_DIR/xray.absent" ]]; then
         rm -f "$XRAY_BIN"
@@ -331,13 +372,16 @@ EOF
 issue_certificate() {
     log "检查 Let's Encrypt ECDSA P-384 证书：$DOMAIN"
     if [[ ! -x "$ACME_BIN" ]]; then
-        if [[ -n "$EMAIL" ]]; then curl -fsSL --retry 3 https://get.acme.sh | sh -s "email=$EMAIL"
-        else curl -fsSL --retry 3 https://get.acme.sh | sh; fi
+        if [[ -n "$EMAIL" ]]; then
+            curl -fsSL --retry 3 https://get.acme.sh | sh -s "email=$EMAIL"
+        else
+            curl -fsSL --retry 3 https://get.acme.sh | sh
+        fi
     fi
     [[ -x "$ACME_BIN" ]] || die 'acme.sh 安装失败。'
     "$ACME_BIN" --set-default-ca --server letsencrypt
 
-    local d="$ACME_HOME/${DOMAIN}_ecc" cert="$ACME_HOME/${DOMAIN}_ecc/fullchain.cer" key="$ACME_HOME/${DOMAIN}_ecc/${DOMAIN}.key"
+    local cert="$ACME_HOME/${DOMAIN}_ecc/fullchain.cer" key="$ACME_HOME/${DOMAIN}_ecc/${DOMAIN}.key"
     if [[ -s "$cert" && -s "$key" ]] && openssl x509 -in "$cert" -noout -checkhost "$DOMAIN" >/dev/null 2>&1 && openssl x509 -in "$cert" -noout -checkend 0 >/dev/null 2>&1; then
         log '已有证书仍有效，不强制续期；直接部署现有证书。'
     elif [[ -s "$cert" && -s "$key" ]]; then
@@ -396,9 +440,7 @@ EOF
 }
 
 prepare_existing_xray_binary() {
-    # The upstream installer calls /usr/local/bin/xray -version before it
-    # installs anything. If an earlier rollback left mode 0600/0644, the
-    # upstream installer itself aborts with "Permission denied".
+    # The upstream installer calls xray -version before installing anything.
     [[ -e "$XRAY_BIN" || -L "$XRAY_BIN" ]] || return 0
     [[ -f "$XRAY_BIN" && ! -L "$XRAY_BIN" ]] || die "现有 Xray 路径不是普通文件：$XRAY_BIN；请先检查。"
 
@@ -409,40 +451,28 @@ prepare_existing_xray_binary() {
             *,noexec,*) die "/usr/local/bin 所在文件系统带 noexec，不能执行 Xray。请先修复挂载选项；脚本不会绕过 noexec。" ;;
         esac
     fi
-
     if [[ ! -x "$XRAY_BIN" ]]; then
         warn "发现现有 Xray 没有执行权限（$(stat -c '%A %a' "$XRAY_BIN" 2>/dev/null || echo unknown)），修复为 0755。"
         chmod 0755 "$XRAY_BIN" || die "无法为 $XRAY_BIN 设置执行权限。"
     fi
-
     if "$XRAY_BIN" -version >/dev/null 2>&1; then
         log '现有 Xray 二进制可执行，继续交给官方安装器检查版本。'
         return 0
     fi
-
-    # If chmod fixed permissions but the binary is still unusable (damaged or
-    # wrong architecture), move it aside inside this run's private temp dir.
-    # This makes the upstream installer treat the operation as a fresh binary
-    # installation instead of trying to execute the broken old binary.
     warn '现有 Xray 二进制仍无法运行；先将旧文件备份到临时目录，再由官方安装器重新安装。'
     cp -a "$XRAY_BIN" "$BACKUP_DIR/xray.unusable"
     mv -f "$XRAY_BIN" "$TMP_DIR/xray.unusable"
 }
 
 install_xray() {
-    local installer="$TMP_DIR/install-release.sh"
-    local version
+    local installer="$TMP_DIR/install-release.sh" version
     log '下载并运行 XTLS 官方安装器。'
     curl -fL --retry 3 --connect-timeout 10 "$XRAY_INSTALLER_URL" -o "$installer"
     chmod 0700 "$installer"
-
-    # Repair/check the old executable BEFORE the official installer runs.
-    # The official installer calls /usr/local/bin/xray -version internally.
     prepare_existing_xray_binary
 
     local -a args=(install --without-geodata --manually-restart-later)
     [[ -f /etc/systemd/system/xray.service ]] && args+=(--no-update-service)
-
     XRAY_CHANGED=1
     bash "$installer" "${args[@]}"
 
@@ -459,14 +489,17 @@ install_xray() {
     bash "$installer" update-geodata
     [[ -s "$XRAY_DATA/geoip.dat" && -s "$XRAY_DATA/geosite.dat" ]] || die 'GeoIP/GeoSite 数据文件不完整。'
 }
+
 load_state() {
     if [[ -s "$STATE_FILE" ]]; then
         python3 - "$STATE_FILE" <<'PY'
 import json,sys
 s=json.load(open(sys.argv[1]))
 for k in ('privateKey','publicKey','shortId','clients'):
- if k not in s: raise SystemExit('state.json 缺少字段：'+k)
-if not isinstance(s['clients'],list): raise SystemExit('clients 格式错误')
+    if k not in s:
+        raise SystemExit('state.json 缺少字段：'+k)
+if not isinstance(s['clients'],list):
+    raise SystemExit('clients 格式错误')
 PY
         chmod 600 "$STATE_FILE"
     else
@@ -475,20 +508,27 @@ import json,sys
 c=json.load(open(sys.argv[1])); tags=set(sys.argv[2:])
 raise SystemExit(0 if any(isinstance(x,dict) and x.get('tag') in tags for x in c.get('inbounds',[])) else 1)
 PY
-        then die '发现已有受管或旧版入站，但 state.json 不存在；为防止更换节点身份，停止。'; fi
+        then
+            die '发现已有受管或旧版入站，但 state.json 不存在；为防止更换节点身份，停止。'
+        fi
         "$XRAY_BIN" x25519 > "$TMP_DIR/x25519.txt" 2>&1 || { cat "$TMP_DIR/x25519.txt" >&2; die 'xray x25519 失败。'; }
         python3 - "$TMP_DIR/x25519.txt" "$STATE_FILE" <<'PY'
 import json,re,secrets,sys
 text=open(sys.argv[1],encoding='utf-8',errors='replace').read(); v={}
 for line in text.splitlines():
- m=re.match(r'\s*([^:]+):\s*(\S+)\s*$',line)
- if not m: continue
- k=re.sub(r'[^a-z]','',m.group(1).lower()); value=m.group(2)
- if k in ('privatekey','private'): v['privateKey']=value
- if k in ('password','passwordpublickey','publickey','public'): v['publicKey']=value
-if not v.get('privateKey') or not v.get('publicKey'): raise SystemExit('无法解析 Xray x25519 密钥输出')
+    m=re.match(r'\s*([^:]+):\s*(\S+)\s*$',line)
+    if not m:
+        continue
+    k=re.sub(r'[^a-z]','',m.group(1).lower()); value=m.group(2)
+    if k in ('privatekey','private'):
+        v['privateKey']=value
+    if k in ('password','passwordpublickey','publickey','public'):
+        v['publicKey']=value
+if not v.get('privateKey') or not v.get('publicKey'):
+    raise SystemExit('无法解析 Xray x25519 密钥输出')
 v.update(shortId=secrets.token_hex(8),clients=[])
-with open(sys.argv[2],'w') as f: json.dump(v,f,indent=2); f.write('\n')
+with open(sys.argv[2],'w') as f:
+    json.dump(v,f,indent=2); f.write('\n')
 PY
         chmod 600 "$STATE_FILE"
     fi
@@ -501,16 +541,20 @@ import json,sys
 cfg=json.load(open(sys.argv[1])); path=sys.argv[2]; tags=set(sys.argv[3:]); s=json.load(open(path))
 ids={x.get('id') for x in s['clients'] if isinstance(x,dict)}
 for inbound in cfg.get('inbounds',[]):
- if not isinstance(inbound,dict) or inbound.get('tag') not in tags: continue
- reality=inbound.get('streamSettings',{}).get('realitySettings',{})
- if reality.get('privateKey') and reality['privateKey']!=s['privateKey']: raise SystemExit('受管入站私钥与 state.json 不一致，停止。')
- if reality.get('shortIds') and s['shortId'] not in reality['shortIds']: raise SystemExit('受管入站 ShortID 与 state.json 不一致，停止。')
- for c in inbound.get('settings',{}).get('clients',[]):
-  uid=c.get('id') if isinstance(c,dict) else None
-  if uid and uid not in ids:
-   email=c.get('email',f'imported-{len(s["clients"])+1}@vless.local')
-   s['clients'].append({'id':uid,'email':email,'remark':email}); ids.add(uid)
-with open(path,'w') as f: json.dump(s,f,indent=2,ensure_ascii=False); f.write('\n')
+    if not isinstance(inbound,dict) or inbound.get('tag') not in tags:
+        continue
+    reality=inbound.get('streamSettings',{}).get('realitySettings',{})
+    if reality.get('privateKey') and reality['privateKey']!=s['privateKey']:
+        raise SystemExit('受管入站私钥与 state.json 不一致，停止。')
+    if reality.get('shortIds') and s['shortId'] not in reality['shortIds']:
+        raise SystemExit('受管入站 ShortID 与 state.json 不一致，停止。')
+    for c in inbound.get('settings',{}).get('clients',[]):
+        uid=c.get('id') if isinstance(c,dict) else None
+        if uid and uid not in ids:
+            email=c.get('email',f'imported-{len(s["clients"])+1}@vless.local')
+            s['clients'].append({'id':uid,'email':email,'remark':email}); ids.add(uid)
+with open(path,'w') as f:
+    json.dump(s,f,indent=2,ensure_ascii=False); f.write('\n')
 PY
     chmod 600 "$STATE_FILE"
 }
@@ -528,70 +572,122 @@ collect_clients() {
 import json,sys,uuid
 p,n,prefix=sys.argv[1],int(sys.argv[2]),sys.argv[3]; s=json.load(open(p)); c=s['clients']
 while len(c)<n:
- i=len(c)+1; name=f'{prefix}-{i:02d}'; c.append({'id':str(uuid.uuid4()),'email':name+'@vless.local','remark':name})
-with open(p,'w') as f: json.dump(s,f,indent=2,ensure_ascii=False); f.write('\n')
+    i=len(c)+1; name=f'{prefix}-{i:02d}'
+    c.append({'id':str(uuid.uuid4()),'email':name+'@vless.local','remark':name})
+with open(p,'w') as f:
+    json.dump(s,f,indent=2,ensure_ascii=False); f.write('\n')
 PY
     chmod 600 "$STATE_FILE"
 }
 
 build_config() {
     local out="$TMP_DIR/config.json"
-    python3 - "$XRAY_CONFIG" "$out" "$STATE_FILE" "$FAMILY" "$DOMAIN" "$TAG4" "$TAG6" "$REALITY_MIN_CLIENT_VERSION" <<'PY'
+    python3 - "$XRAY_CONFIG" "$out" "$STATE_FILE" "$FAMILY" "$EGRESS_FAMILY" "$DOMAIN" "$TAG4" "$TAG6" "$EGRESS_TAG" "$REALITY_MIN_CLIENT_VERSION" <<'PY'
 import copy,json,os,re,sys
-src,out,state_path,fam,domain,tag4,tag6,baseline=sys.argv[1:]
+src,out,state_path,fam,egress_family,domain,tag4,tag6,egress_tag,baseline=sys.argv[1:]
 def ver(s):
- if not isinstance(s,str) or not re.fullmatch(r'\d+\.\d+\.\d+',s): raise SystemExit('minClientVer 格式错误：'+repr(s))
- return tuple(map(int,s.split('.')))
+    if not isinstance(s,str) or not re.fullmatch(r'\d+\.\d+\.\d+',s):
+        raise SystemExit('minClientVer 格式错误：'+repr(s))
+    return tuple(map(int,s.split('.')))
 cfg=json.load(open(src)) if os.path.exists(src) else {}
-if not isinstance(cfg,dict): raise SystemExit('Xray 配置根节点不是对象')
+if not isinstance(cfg,dict):
+    raise SystemExit('Xray 配置根节点不是对象')
 for key in ('inbounds','outbounds'):
- cfg.setdefault(key,[])
- if not isinstance(cfg[key],list): raise SystemExit(key+' 不是数组')
+    cfg.setdefault(key,[])
+    if not isinstance(cfg[key],list):
+        raise SystemExit(key+' 不是数组')
 s=json.load(open(state_path)); tags={tag4,tag6}; mins=[ver(baseline)]
-if s.get('minClientVer'): mins.append(ver(s['minClientVer']))
+if s.get('minClientVer'):
+    mins.append(ver(s['minClientVer']))
 for i in cfg['inbounds']:
- if isinstance(i,dict) and i.get('tag') in tags:
-  if i.get('protocol')!='vless' or i.get('streamSettings',{}).get('security')!='reality': raise SystemExit('受管 tag 已存在但协议不是 VLESS REALITY')
-  old=i.get('streamSettings',{}).get('realitySettings',{}).get('minClientVer')
-  if old: mins.append(ver(old))
+    if isinstance(i,dict) and i.get('tag') in tags:
+        if i.get('protocol')!='vless' or i.get('streamSettings',{}).get('security')!='reality':
+            raise SystemExit('受管 tag 已存在但协议不是 VLESS REALITY')
+        old=i.get('streamSettings',{}).get('realitySettings',{}).get('minClientVer')
+        if old:
+            mins.append(ver(old))
 minimum='.'.join(map(str,max(mins))); active=tag6 if fam=='2' else tag4
 clients=[]
 for c in s['clients']:
- if not isinstance(c,dict) or not c.get('id'): raise SystemExit('客户端 state 记录无效')
- clients.append({'id':c['id'],'flow':'xtls-rprx-vision','email':c.get('email',c.get('remark','client'))})
+    if not isinstance(c,dict) or not c.get('id'):
+        raise SystemExit('客户端 state 记录无效')
+    clients.append({'id':c['id'],'flow':'xtls-rprx-vision','email':c.get('email',c.get('remark','client'))})
 listen='::' if fam in ('2','3') else '0.0.0.0'
 stream={'network':'raw','security':'reality','realitySettings':{'show':False,'target':'127.0.0.1:8443','xver':0,'serverNames':[domain],'privateKey':s['privateKey'],'shortIds':[s['shortId']],'minClientVer':minimum}}
-if fam=='2': stream['sockopt']={'v6only':True}
-elif fam=='3': stream['sockopt']={'v6only':False}
+if fam=='2':
+    stream['sockopt']={'v6only':True}
+elif fam=='3':
+    stream['sockopt']={'v6only':False}
 new={'tag':active,'listen':listen,'port':443,'protocol':'vless','settings':{'clients':clients,'decryption':'none'},'streamSettings':stream,'sniffing':{'enabled':True,'destOverride':['http','tls','quic'],'routeOnly':True}}
 # Preserve unrelated inbounds; replace this project's listener and remove its stale family tag.
 cfg['inbounds']=[i for i in cfg['inbounds'] if not (isinstance(i,dict) and i.get('tag') in tags)]
 cfg['inbounds'].append(new)
 # Keep an existing normal outbound. Add direct only if no usable non-block outbound exists.
-other=[o for o in cfg['outbounds'] if isinstance(o,dict) and o.get('tag')!='block-cn']
-if not other: cfg['outbounds'].insert(0,{'tag':'direct','protocol':'freedom','settings':{}})
+other=[o for o in cfg['outbounds'] if isinstance(o,dict) and o.get('tag') not in ('block-cn',egress_tag)]
+if not other:
+    cfg['outbounds'].insert(0,{'tag':'direct','protocol':'freedom','settings':{}})
+# Validate reserved tags before replacing the script-managed entries.
 blocks=[o for o in cfg['outbounds'] if isinstance(o,dict) and o.get('tag')=='block-cn']
-if len(blocks)>1: raise SystemExit('存在多个 block-cn outbound，拒绝自动合并')
-if blocks and blocks[0].get('protocol')!='blackhole': raise SystemExit('现有 block-cn 不是 blackhole，拒绝覆盖')
-cfg['outbounds']=[o for o in cfg['outbounds'] if not (isinstance(o,dict) and o.get('tag')=='block-cn')]
+if len(blocks)>1:
+    raise SystemExit('存在多个 block-cn outbound，拒绝自动合并')
+if blocks and blocks[0].get('protocol')!='blackhole':
+    raise SystemExit('现有 block-cn 不是 blackhole，拒绝覆盖')
+existing=[o for o in cfg['outbounds'] if isinstance(o,dict) and o.get('tag')==egress_tag]
+if len(existing)>1:
+    raise SystemExit('存在多个 '+egress_tag+' outbound，拒绝自动合并')
+strategy='ForceIPv4' if egress_family=='4' else 'ForceIPv6'
+managed_egress={'tag':egress_tag,'protocol':'freedom','settings':{},'streamSettings':{'sockopt':{'domainStrategy':strategy}}}
+if existing:
+    old=existing[0]
+    old_stream=old.get('streamSettings')
+    old_sock=old_stream.get('sockopt',{}) if isinstance(old_stream,dict) else None
+    if (old.get('protocol')!='freedom' or old.get('settings',{})!={} or
+        set(old.keys())!={'tag','protocol','settings','streamSettings'} or
+        not isinstance(old_stream,dict) or set(old_stream.keys())!={'sockopt'} or
+        not isinstance(old_sock,dict) or set(old_sock.keys())!={'domainStrategy'} or
+        old_sock.get('domainStrategy') not in ('ForceIPv4','ForceIPv6')):
+        raise SystemExit('保留的专用出站 tag 已存在但不符合本脚本旧版格式，拒绝覆盖：'+egress_tag)
+cfg['outbounds']=[o for o in cfg['outbounds'] if not (isinstance(o,dict) and o.get('tag') in ('block-cn',egress_tag))]
 cfg['outbounds'].append({'tag':'block-cn','protocol':'blackhole','settings':{}})
+cfg['outbounds'].append(managed_egress)
 r=cfg.setdefault('routing',{})
-if not isinstance(r,dict) or r.get('script'): raise SystemExit('现有 routing 无法安全合并')
+if not isinstance(r,dict) or r.get('script'):
+    raise SystemExit('现有 routing 无法安全合并')
 r['domainStrategy']='IPOnDemand'; rules=r.setdefault('rules',[])
-if not isinstance(rules,list): raise SystemExit('routing.rules 不是数组')
-def ours(x):
- if not isinstance(x,dict) or x.get('outboundTag')!='block-cn': return False
- t=x.get('inboundTag',[]); d=x.get('domain',[]); ip=x.get('ip',[])
- if isinstance(t,str): t=[t]
- if isinstance(d,str): d=[d]
- if isinstance(ip,str): ip=[ip]
- return isinstance(t,list) and set(t).issubset(tags) and bool(t) and (('geosite:cn' in d) or ('geoip:cn' in ip))
-r['rules']=[x for x in rules if not ours(x)]
-r['rules']=[{'type':'field','inboundTag':[active],'domain':['geosite:cn'],'outboundTag':'block-cn'},{'type':'field','inboundTag':[active],'ip':['geoip:cn'],'outboundTag':'block-cn'}]+r['rules']
-with open(out,'w') as f: json.dump(cfg,f,indent=2,ensure_ascii=False); f.write('\n')
+if not isinstance(rules,list):
+    raise SystemExit('routing.rules 不是数组')
+def inbound_tags(x):
+    t=x.get('inboundTag',[]) if isinstance(x,dict) else []
+    return [t] if isinstance(t,str) else t if isinstance(t,list) else []
+def ours_cn(x):
+    if not isinstance(x,dict) or x.get('type')!='field' or x.get('outboundTag')!='block-cn':
+        return False
+    t=inbound_tags(x)
+    if len(t)!=1 or t[0] not in tags:
+        return False
+    if set(x.keys())=={'type','inboundTag','domain','outboundTag'}:
+        return x.get('domain')==['geosite:cn']
+    if set(x.keys())=={'type','inboundTag','ip','outboundTag'}:
+        return x.get('ip')==['geoip:cn']
+    return False
+def ours_egress(x):
+    return (isinstance(x,dict) and set(x.keys())=={'type','inboundTag','outboundTag'} and
+            x.get('type')=='field' and x.get('outboundTag')==egress_tag and
+            len(inbound_tags(x))==1 and inbound_tags(x)[0] in tags)
+r['rules']=[x for x in rules if not (ours_cn(x) or ours_egress(x))]
+r['rules']=[
+    {'type':'field','inboundTag':[active],'domain':['geosite:cn'],'outboundTag':'block-cn'},
+    {'type':'field','inboundTag':[active],'ip':['geoip:cn'],'outboundTag':'block-cn'},
+    {'type':'field','inboundTag':[active],'outboundTag':egress_tag}
+]+r['rules']
 s['minClientVer']=minimum
-with open(state_path,'w') as f: json.dump(s,f,indent=2,ensure_ascii=False); f.write('\n')
-print('minClientVer='+minimum); print('activeTag='+active)
+s['egressFamily']=egress_family
+s['egressStrategy']=strategy
+with open(out,'w') as f:
+    json.dump(cfg,f,indent=2,ensure_ascii=False); f.write('\n')
+with open(state_path,'w') as f:
+    json.dump(s,f,indent=2,ensure_ascii=False); f.write('\n')
+print('minClientVer='+minimum); print('activeTag='+active); print('egressStrategy='+strategy)
 PY
     ACTIVE_TAG="$TAG4"
     [[ "$FAMILY" == 2 ]] && ACTIVE_TAG="$TAG6"
@@ -599,32 +695,91 @@ PY
 }
 
 install_firewall() {
-    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then die 'UFW 正在运行；为避免冲突，请先统一防火墙管理方式。'; fi
-    if systemctl is-active --quiet firewalld.service 2>/dev/null; then die 'firewalld 正在运行；为避免冲突，请先统一防火墙管理方式。'; fi
-    printf '%s\n' "$SSH_PORT" > "$STATE_DIR/ssh-port"; chmod 600 "$STATE_DIR/ssh-port"
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+        die 'UFW 正在运行；为避免冲突，请先统一防火墙管理方式。'
+    fi
+    if systemctl is-active --quiet firewalld.service 2>/dev/null; then
+        die 'firewalld 正在运行；为避免冲突，请先统一防火墙管理方式。'
+    fi
+    printf '%s\n' "$SSH_PORT" > "$STATE_DIR/ssh-port"
+    printf '%s\n' "$FAMILY" > "$STATE_DIR/firewall-family"
+    chmod 600 "$STATE_DIR/ssh-port" "$STATE_DIR/firewall-family"
+
     cat > "$FW_SCRIPT" <<'FW'
 #!/usr/bin/env bash
 set -Eeuo pipefail
-PORT="$(cat /root/vless-reality/ssh-port)"
-[[ "$PORT" =~ ^[0-9]+$ ]] && ((PORT>=1 && PORT<=65535)) || exit 1
-apply() {
- local bin="$1" chain='VLESS_REALITY_IN'
- command -v "$bin" >/dev/null 2>&1 || return 0
- "$bin" -S INPUT >/dev/null 2>&1 || return 0
- if "$bin" -S "$chain" >/dev/null 2>&1; then
-  "$bin" -S "$chain" | grep -Eq 'vless-reality-managed-(v1|chain-v2|chain-v3)' || { echo "Refusing to flush unowned $chain" >&2; return 1; }
-  "$bin" -F "$chain"
- else "$bin" -N "$chain"; fi
- "$bin" -A "$chain" -p tcp --dport "$PORT" -j ACCEPT
- "$bin" -A "$chain" -p tcp --dport 80 -j ACCEPT
- "$bin" -A "$chain" -p tcp --dport 443 -j ACCEPT
- if [[ "$bin" == iptables ]]; then "$bin" -A "$chain" -p icmp --icmp-type echo-request -j DROP
- else "$bin" -A "$chain" -p ipv6-icmp --icmpv6-type echo-request -j DROP; fi
- "$bin" -A "$chain" -m comment --comment vless-reality-managed-v1 -j RETURN
- "$bin" -C INPUT -j "$chain" 2>/dev/null || "$bin" -I INPUT 1 -j "$chain"
+STATE=/root/vless-reality
+PORT="$(cat "$STATE/ssh-port")"
+FAMILY="$(cat "$STATE/firewall-family")"
+[[ "$PORT" =~ ^[0-9]+$ ]] && (( PORT >= 1 && PORT <= 65535 )) || exit 1
+[[ "$FAMILY" == 1 || "$FAMILY" == 2 || "$FAMILY" == 3 ]] || exit 1
+CHAIN='VLESS_REALITY_IN'
+OWNED_RE='vless-reality-managed-(v1|chain-v2|chain-v3|v2-v4|v2-v6)'
+
+chain_exists() { "$1" -S "$CHAIN" >/dev/null 2>&1; }
+chain_owned() {
+    "$1" -S "$CHAIN" 2>/dev/null | grep -Eq -- "$OWNED_RE"
 }
-apply iptables
-apply ip6tables
+remove_owned_chain() {
+    local bin="$1"
+    command -v "$bin" >/dev/null 2>&1 || return 0
+    "$bin" -S INPUT >/dev/null 2>&1 || return 0
+    chain_exists "$bin" || return 0
+    chain_owned "$bin" || { echo "Refusing to remove unowned $CHAIN in $bin" >&2; return 1; }
+    while "$bin" -C INPUT -j "$CHAIN" 2>/dev/null; do
+        "$bin" -D INPUT -j "$CHAIN"
+    done
+    "$bin" -F "$CHAIN"
+    "$bin" -X "$CHAIN"
+}
+apply_chain() {
+    local bin="$1" marker="$2" kind="$3" icmp_type
+    command -v "$bin" >/dev/null 2>&1 || { echo "Required firewall command not found: $bin" >&2; return 1; }
+    "$bin" -S INPUT >/dev/null 2>&1 || { echo "Cannot inspect INPUT chain for $bin" >&2; return 1; }
+    if chain_exists "$bin"; then
+        chain_owned "$bin" || { echo "Refusing to flush unowned $CHAIN in $bin" >&2; return 1; }
+        "$bin" -F "$CHAIN"
+    else
+        "$bin" -N "$CHAIN"
+    fi
+
+    "$bin" -A "$CHAIN" -p tcp --dport "$PORT" -j ACCEPT
+    "$bin" -A "$CHAIN" -p tcp --dport 80 -j ACCEPT
+    "$bin" -A "$CHAIN" -p tcp --dport 443 -j ACCEPT
+    if [[ "$kind" == ipv4 ]]; then
+        "$bin" -A "$CHAIN" -p icmp --icmp-type echo-request -j DROP
+    else
+        # Preserve essential ICMPv6 diagnostics and neighbor/router discovery.
+        for icmp_type in destination-unreachable packet-too-big time-exceeded parameter-problem router-solicitation router-advertisement neighbour-solicitation neighbour-advertisement; do
+            "$bin" -A "$CHAIN" -p ipv6-icmp --icmpv6-type "$icmp_type" -j ACCEPT
+        done
+        # Keep the previous no-ping behavior without blocking required ICMPv6.
+        "$bin" -A "$CHAIN" -p ipv6-icmp --icmpv6-type echo-request -j DROP
+    fi
+    "$bin" -A "$CHAIN" -m comment --comment "$marker" -j RETURN
+
+    # Reinsert the managed jump at the beginning so the rules are deterministic.
+    while "$bin" -C INPUT -j "$CHAIN" 2>/dev/null; do
+        "$bin" -D INPUT -j "$CHAIN"
+    done
+    "$bin" -I INPUT 1 -j "$CHAIN"
+}
+
+case "$FAMILY" in
+    1)
+        apply_chain iptables vless-reality-managed-v2-v4 ipv4
+        # Remove only a chain carrying this script's marker from an older dual-stack install.
+        remove_owned_chain ip6tables
+        ;;
+    2)
+        remove_owned_chain iptables
+        apply_chain ip6tables vless-reality-managed-v2-v6 ipv6
+        ;;
+    3)
+        apply_chain iptables vless-reality-managed-v2-v4 ipv4
+        apply_chain ip6tables vless-reality-managed-v2-v6 ipv6
+        ;;
+esac
 FW
     chmod 700 "$FW_SCRIPT"
     cat > "$FW_UNIT" <<EOF
@@ -661,23 +816,23 @@ WAS=0; systemctl is-active --quiet xray.service && WAS=1 || true
 cp -a "$BIN" "$B/xray.before"
 [[ -d "$DATA" ]] && cp -a "$DATA" "$B/data.before"
 rollback(){
- echo '[WARN] Xray 更新失败，正在回滚。' >&2
- systemctl stop xray.service >/dev/null 2>&1 || true
- cp -a "$B/xray.before" "$BIN"
- chmod 0755 "$BIN"
- if [[ -d "$B/data.before" ]]; then rm -rf "$DATA"; cp -a "$B/data.before" "$DATA"; fi
- if (( WAS )); then systemctl start xray.service >/dev/null 2>&1 || true; fi
+    echo '[WARN] Xray 更新失败，正在回滚。' >&2
+    systemctl stop xray.service >/dev/null 2>&1 || true
+    cp -a "$B/xray.before" "$BIN"
+    chmod 0755 "$BIN"
+    if [[ -d "$B/data.before" ]]; then rm -rf "$DATA"; cp -a "$B/data.before" "$DATA"; fi
+    if (( WAS )); then systemctl start xray.service >/dev/null 2>&1 || true; fi
 }
 curl -fsSL --retry 3 "$URL" -o "$T/install-release.sh"
 chmod 700 "$T/install-release.sh"
 # Repair the executable before the upstream installer invokes xray -version.
 if command -v findmnt >/dev/null 2>&1; then
- OPTS="$(findmnt -n -o OPTIONS -T "$BIN" 2>/dev/null || true)"
- case ",$OPTS," in *,noexec,*) echo 'Xray path is on a noexec filesystem.' >&2; exit 1;; esac
+    OPTS="$(findmnt -n -o OPTIONS -T "$BIN" 2>/dev/null || true)"
+    case ",$OPTS," in *,noexec,*) echo 'Xray path is on a noexec filesystem.' >&2; exit 1;; esac
 fi
 chmod 0755 "$BIN"
 if ! "$BIN" -version >/dev/null 2>&1; then
- mv "$BIN" "$T/xray.unusable"
+    mv "$BIN" "$T/xray.unusable"
 fi
 if ! bash "$T/install-release.sh" install --without-geodata --manually-restart-later --no-update-service; then rollback; exit 1; fi
 chmod 0755 "$BIN"
@@ -688,9 +843,9 @@ V="${VERSION_OUTPUT%%$'\n'*}"
 python3 - "$V" "$MIN" <<'PY' || { rollback; exit 1; }
 import re,sys
 def p(s):
- m=re.search(r'(\d+)\.(\d+)\.(\d+)',s)
- if not m: raise SystemExit(1)
- return tuple(map(int,m.groups()))
+    m=re.search(r'(\d+)\.(\d+)\.(\d+)',s)
+    if not m: raise SystemExit(1)
+    return tuple(map(int,m.groups()))
 raise SystemExit(0 if p(sys.argv[1])>=p(sys.argv[2]) else 1)
 PY
 [[ -s "$DATA/geoip.dat" && -s "$DATA/geosite.dat" ]] || { rollback; exit 1; }
@@ -726,23 +881,25 @@ EOF
 generate_qr() {
     log '生成客户端标准 VLESS 分享链接与二维码。'
     python3 - "$STATE_FILE" "$SHARE_DIR" "$DOMAIN" "$VLESS_PORT" <<'PY'
-import json,os,re,sys,urllib.parse
+import json,os,sys,urllib.parse
 state_path,out,host,port=sys.argv[1:]; os.makedirs(out,mode=0o700,exist_ok=True)
 s=json.load(open(state_path)); clients=s.get('clients',[])
-if not clients: raise SystemExit('没有客户端 UUID，不能生成二维码')
+if not clients:
+    raise SystemExit('没有客户端 UUID，不能生成二维码')
 # Remove stale generated client files; keep unrelated files.
 for n in os.listdir(out):
- if n.endswith(('.txt','.png')):
-  p=os.path.join(out,n)
-  if os.path.isfile(p): os.remove(p)
-readme=['VLESS + Vision + REALITY share links',f'Address: {host}:{port}',f'SNI: {host}',f'MinClientVer: {s.get("minClientVer","26.3.27")}','']
+    if n.endswith(('.txt','.png')):
+        p=os.path.join(out,n)
+        if os.path.isfile(p):
+            os.remove(p)
+readme=['VLESS + Vision + REALITY share links',f'Address: {host}:{port}',f'SNI: {host}',f'MinClientVer: {s.get("minClientVer","26.3.27")}',f'Egress family: IPv{s.get("egressFamily","?")}', '']
 for i,c in enumerate(clients,1):
- remark=c.get('remark') or c.get('email') or f'Client-{i:02d}'
- q=urllib.parse.urlencode([('encryption','none'),('flow','xtls-rprx-vision'),('security','reality'),('sni',host),('fp','chrome'),('pbk',s['publicKey']),('sid',s['shortId']),('type','tcp')])
- uri=f'vless://{c["id"]}@{host}:{port}?{q}#{urllib.parse.quote(remark,safe="")}'
- name=f'client-{i:02d}'
- open(os.path.join(out,name+'.txt'),'w').write(uri+'\n')
- readme += [f'{name} ({remark}):',uri,'']
+    remark=c.get('remark') or c.get('email') or f'Client-{i:02d}'
+    q=urllib.parse.urlencode([('encryption','none'),('flow','xtls-rprx-vision'),('security','reality'),('sni',host),('fp','chrome'),('pbk',s['publicKey']),('sid',s['shortId']),('type','tcp')])
+    uri=f'vless://{c["id"]}@{host}:{port}?{q}#{urllib.parse.quote(remark,safe="")}'
+    name=f'client-{i:02d}'
+    open(os.path.join(out,name+'.txt'),'w').write(uri+'\n')
+    readme += [f'{name} ({remark}):',uri,'']
 open(os.path.join(out,'README.txt'),'w').write('\n'.join(readme))
 PY
     local file link png n=0
@@ -822,6 +979,8 @@ TLS 证书：Let's Encrypt ECDSA P-384
 Xray 版本：${final_xray_version}
 minClientVer：$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("minClientVer","26.3.27"))' "$STATE_FILE")
 客户端数量：$(python3 -c 'import json,sys;print(len(json.load(open(sys.argv[1]))["clients"]))' "$STATE_FILE")
+监听模式：$([[ "$FAMILY" == 1 ]] && echo IPv4 || [[ "$FAMILY" == 2 ]] && echo IPv6 || echo IPv4+IPv6)
+VLESS 固定出站：IPv${EGRESS_FAMILY}（${EGRESS_STRATEGY}）
 二维码数量：$(find "$SHARE_DIR" -maxdepth 1 -type f -name 'client-*.png' | wc -l)
 二维码 PNG：${SHARE_DIR}
 Xray 配置：${XRAY_CONFIG}
@@ -830,8 +989,8 @@ Xray 配置：${XRAY_CONFIG}
 自动更新：每周日 04:20（随机延迟 30 分钟）
 大陆拦截：geosite:cn + geoip:cn，仅本项目 VLESS 入站
 ============================================================
-请在云厂商安全组放行 TCP ${SSH_PORT}、80、443。UDP 443 不修改。
-Cloudflare DNS 必须保持 DNS only（灰云）。
+请在云厂商安全组放行所选地址族的 TCP ${SSH_PORT}、80、443。
+Cloudflare DNS 必须保持 DNS only（灰云）。UDP 443 不修改。
 EOF
     show_qr
 }
