@@ -104,13 +104,13 @@ REALITY 不使用你为 VPS 申请的证书，但仍然需要配置可用的目�
 建议将本项目文件放入你现有仓库的 `vless-reality/` 子目录，这样不会覆盖仓库根目录现有的 HY2 README 和脚本。仓库当前默认分支为 `main`。
 
 ```bash
-apt-get update && apt-get install -y curl ca-certificates && bash <(curl -fsSL "https://raw.githubusercontent.com/qy3108/hysteria2-auto-install/main/vless-reality/vless-reality-auto-install.sh")
+apt-get update && apt-get install -y curl ca-certificates && bash <(curl -fsSL "https://raw.githubusercontent.com/qy3108/vless-reality-auto-install/main/vless-reality-auto-install.sh")
 ```
 
 也可以先下载再执行：
 
 ```bash
-curl -fL "https://raw.githubusercontent.com/qy3108/hysteria2-auto-install/main/vless-reality/vless-reality-auto-install.sh" -o /root/vless-reality-auto-install.sh && bash /root/vless-reality-auto-install.sh
+curl -fL "https://raw.githubusercontent.com/qy3108/vless-reality-auto-install/main/vless-reality-auto-install.sh" -o /root/vless-reality-auto-install.sh && bash /root/vless-reality-auto-install.sh
 ```
 
 脚本通过 `bash` 执行，不需要 `chmod +x`。执行时会交互询问：
