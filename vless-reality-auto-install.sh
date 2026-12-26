@@ -8,8 +8,7 @@ XRAY_INSTALLER_URL='https://github.com/XTLS/Xray-install/raw/main/install-releas
 XRAY_BIN='/usr/local/bin/xray'
 XRAY_CONFIG='/usr/local/etc/xray/config.json'
 XRAY_DATA='/usr/local/share/xray'
-XRAY_MIN_VERSION='26.9.8'
-REALITY_MIN_CLIENT_VERSION='26.3.27'
+XRAY_MIN_VERSION='26.9.9'
 
 STATE_DIR='/root/vless-reality'
 STATE_FILE="$STATE_DIR/state.json"
@@ -410,7 +409,28 @@ issue_certificate() {
 
 configure_nginx_tls() {
     [[ -s "$NGINX_ROOT/index.html" ]] || cat > "$NGINX_ROOT/index.html" <<'HTML'
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Welcome</title></head><body><main><h1>Welcome</h1><p>The site is running normally.</p></main></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DevNotes - Cloud & Network Engineering</title>
+<style>
+body{font-family:system-ui,-apple-system,sans-serif;max-width:760px;margin:40px auto;padding:0 20px;line-height:1.6;color:#222;background:#fafafa}
+header{border-bottom:1px solid #e5e5e5;padding-bottom:16px;margin-bottom:32px}
+nav a{margin-right:16px;color:#0066cc;text-decoration:none;font-size:14px}
+article{background:#fff;padding:24px;border-radius:8px;border:1px solid #eaeaea;margin-bottom:20px}
+footer{margin-top:48px;font-size:13px;color:#666;text-align:center}
+</style>
+</head>
+<body>
+<header><h1>DevNotes</h1><nav><a href="#arch">Architecture</a><a href="#linux">Linux Kernel</a><a href="#about">About</a></nav></header>
+<main>
+<article id="arch"><h2>Optimizing TCP Congestion Control on Linux</h2><p>Modern high-bandwidth, long-distance links benefit from well-tuned network stacks and fair queuing.</p></article>
+<article id="linux"><h2>TLS 1.3 Handshake & Forward Secrecy</h2><p>Modern TLS deployments balance interoperability, performance and cryptographic security across edge nodes.</p></article>
+</main>
+<footer>&copy; 2026 DevNotes Engineering. All rights reserved.</footer>
+</body>
+</html>
 HTML
     cat > "$NGINX_TLS_CONF" <<EOF
 # Managed by vless-reality-auto-install.sh
@@ -582,13 +602,9 @@ PY
 
 build_config() {
     local out="$TMP_DIR/config.json"
-    python3 - "$XRAY_CONFIG" "$out" "$STATE_FILE" "$FAMILY" "$EGRESS_FAMILY" "$DOMAIN" "$TAG4" "$TAG6" "$EGRESS_TAG" "$REALITY_MIN_CLIENT_VERSION" <<'PY'
-import copy,json,os,re,sys
-src,out,state_path,fam,egress_family,domain,tag4,tag6,egress_tag,baseline=sys.argv[1:]
-def ver(s):
-    if not isinstance(s,str) or not re.fullmatch(r'\d+\.\d+\.\d+',s):
-        raise SystemExit('minClientVer 格式错误：'+repr(s))
-    return tuple(map(int,s.split('.')))
+    python3 - "$XRAY_CONFIG" "$out" "$STATE_FILE" "$FAMILY" "$EGRESS_FAMILY" "$DOMAIN" "$TAG4" "$TAG6" "$EGRESS_TAG" <<'PY'
+import copy,json,os,sys
+src,out,state_path,fam,egress_family,domain,tag4,tag6,egress_tag=sys.argv[1:]
 cfg=json.load(open(src)) if os.path.exists(src) else {}
 if not isinstance(cfg,dict):
     raise SystemExit('Xray 配置根节点不是对象')
@@ -596,24 +612,21 @@ for key in ('inbounds','outbounds'):
     cfg.setdefault(key,[])
     if not isinstance(cfg[key],list):
         raise SystemExit(key+' 不是数组')
-s=json.load(open(state_path)); tags={tag4,tag6}; mins=[ver(baseline)]
-if s.get('minClientVer'):
-    mins.append(ver(s['minClientVer']))
+s=json.load(open(state_path)); tags={tag4,tag6}; active=tag6 if fam=='2' else tag4
 for i in cfg['inbounds']:
     if isinstance(i,dict) and i.get('tag') in tags:
         if i.get('protocol')!='vless' or i.get('streamSettings',{}).get('security')!='reality':
             raise SystemExit('受管 tag 已存在但协议不是 VLESS REALITY')
-        old=i.get('streamSettings',{}).get('realitySettings',{}).get('minClientVer')
-        if old:
-            mins.append(ver(old))
-minimum='.'.join(map(str,max(mins))); active=tag6 if fam=='2' else tag4
 clients=[]
 for c in s['clients']:
     if not isinstance(c,dict) or not c.get('id'):
         raise SystemExit('客户端 state 记录无效')
     clients.append({'id':c['id'],'flow':'xtls-rprx-vision','email':c.get('email',c.get('remark','client'))})
 listen='::' if fam in ('2','3') else '0.0.0.0'
-stream={'network':'raw','security':'reality','realitySettings':{'show':False,'target':'127.0.0.1:8443','xver':0,'serverNames':[domain],'privateKey':s['privateKey'],'shortIds':[s['shortId']],'minClientVer':minimum}}
+# Mihomo currently reports REALITY client version 1.8.2. Set this explicit
+# floor for compatibility; the independent X25519MLKEM768 key-share requirement
+# is handled by the client's support-x25519mlkem768 option / compatible TLS stack.
+stream={'network':'raw','security':'reality','realitySettings':{'show':False,'target':'127.0.0.1:8443','xver':0,'serverNames':[domain],'privateKey':s['privateKey'],'shortIds':[s['shortId']],'minClientVer':'1.8.2'}}
 if fam=='2':
     stream['sockopt']={'v6only':True}
 elif fam=='3':
@@ -680,14 +693,14 @@ r['rules']=[
     {'type':'field','inboundTag':[active],'ip':['geoip:cn'],'outboundTag':'block-cn'},
     {'type':'field','inboundTag':[active],'outboundTag':egress_tag}
 ]+r['rules']
-s['minClientVer']=minimum
+s['minClientVer']='1.8.2'
 s['egressFamily']=egress_family
 s['egressStrategy']=strategy
 with open(out,'w') as f:
     json.dump(cfg,f,indent=2,ensure_ascii=False); f.write('\n')
 with open(state_path,'w') as f:
     json.dump(s,f,indent=2,ensure_ascii=False); f.write('\n')
-print('minClientVer='+minimum); print('activeTag='+active); print('egressStrategy='+strategy)
+print('minClientVer=1.8.2 (Mihomo compatibility)'); print('activeTag='+active); print('egressStrategy='+strategy)
 PY
     ACTIVE_TAG="$TAG4"
     [[ "$FAMILY" == 2 ]] && ACTIVE_TAG="$TAG6"
@@ -807,7 +820,7 @@ CONF=/usr/local/etc/xray/config.json
 DATA=/usr/local/share/xray
 URL=https://github.com/XTLS/Xray-install/raw/main/install-release.sh
 ROOT=/root/vless-reality/backups
-MIN=26.9.8
+MIN=26.9.9
 mkdir -p "$ROOT"
 B="$(mktemp -d "$ROOT/update-$(date +%Y%m%d-%H%M%S).XXXXXX")"
 T="$(mktemp -d)"
@@ -892,10 +905,10 @@ for n in os.listdir(out):
         p=os.path.join(out,n)
         if os.path.isfile(p):
             os.remove(p)
-readme=['VLESS + Vision + REALITY share links',f'Address: {host}:{port}',f'SNI: {host}',f'MinClientVer: {s.get("minClientVer","26.3.27")}',f'Egress family: IPv{s.get("egressFamily","?")}', '']
+readme=['VLESS + Vision + REALITY share links',f'Address: {host}:{port}',f'SNI: {host}',f'MinClientVer: {s.get("minClientVer","1.8.2")}',f'Egress family: IPv{s.get("egressFamily","?")}', '']
 for i,c in enumerate(clients,1):
     remark=c.get('remark') or c.get('email') or f'Client-{i:02d}'
-    q=urllib.parse.urlencode([('encryption','none'),('flow','xtls-rprx-vision'),('security','reality'),('sni',host),('fp','chrome'),('pbk',s['publicKey']),('sid',s['shortId']),('type','tcp')])
+    q=urllib.parse.urlencode([('encryption','none'),('flow','xtls-rprx-vision'),('security','reality'),('sni',host),('fp','chrome'),('support-x25519mlkem768','true'),('pbk',s['publicKey']),('sid',s['shortId']),('type','tcp')])
     uri=f'vless://{c["id"]}@{host}:{port}?{q}#{urllib.parse.quote(remark,safe="")}'
     name=f'client-{i:02d}'
     open(os.path.join(out,name+'.txt'),'w').write(uri+'\n')
@@ -977,7 +990,7 @@ REALITY target：${NGINX_TARGET}
 Nginx TLS 回落：127.0.0.1:8443
 TLS 证书：Let's Encrypt ECDSA P-384
 Xray 版本：${final_xray_version}
-minClientVer：$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("minClientVer","26.3.27"))' "$STATE_FILE")
+minClientVer：1.8.2（Mihomo 兼容性设置）
 客户端数量：$(python3 -c 'import json,sys;print(len(json.load(open(sys.argv[1]))["clients"]))' "$STATE_FILE")
 监听模式：$([[ "$FAMILY" == 1 ]] && echo IPv4 || [[ "$FAMILY" == 2 ]] && echo IPv6 || echo IPv4+IPv6)
 VLESS 固定出站：IPv${EGRESS_FAMILY}（${EGRESS_STRATEGY}）
