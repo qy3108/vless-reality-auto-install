@@ -1,143 +1,197 @@
-# VLESS + Vision + REALITY 自动安装脚本
+# VLESS + Vision + REALITY 自动安装
 
-适用系统：Debian / Ubuntu（systemd）。脚本安装 Xray、Nginx、Let's Encrypt 证书，并创建 VLESS + Vision + REALITY 入站、客户端分享链接和二维码。
+面向 Debian / Ubuntu VPS 的 Xray 自动部署脚本，提供 VLESS + REALITY + XTLS Vision，使用 TCP 443 对外提供服务，并由本机 Nginx 处理 REALITY 回落请求。
 
-本版本在原功能上落实两项调整：
+本项目的设计目标是保持传输路径简洁：不叠加额外代理层、不主动填充流量、不做随机分片，也不擅自修改系统 TCP 拥塞控制参数。优先考虑连接稳定性、延迟和实际吞吐，同时避免把“伪装参数越多越好”当作设计原则。
 
-1. 为本脚本管理的 VLESS 入站增加专用 `freedom` 出站，并固定目标域名解析的地址族（IPv4 或 IPv6）。
-2. 防火墙规则按所选监听模式启用 IPv4、IPv6 或双栈，并保留必要的 ICMPv6 控制报文。
+> **重要：没有任何配置可以保证流量不可识别或 VPS IP 永不被封锁。** REALITY 只能提供特定的握手与回落机制，实际可用性仍受 IP/ASN 声誉、机房线路、目标域名、网络环境、流量行为和客户端实现影响。请不要将本项目理解为“免封”或“不可检测”方案。
 
-SSH 白名单、自定义网站内容回落、HY2 备用模块不包含在本版本中。
+## 设计概览
 
-## 1. 安装前准备
+- 协议：VLESS + REALITY + `xtls-rprx-vision`。
+- 传输：TCP / RAW，公网服务端口 TCP 443。
+- 域名：每台 VPS 使用独立子域名作为连接地址和 REALITY SNI。
+- DNS：Cloudflare DNS only（灰云），A / AAAA 记录指向对应 VPS 公网地址。
+- 回落：Nginx TLS 回落仅监听 `127.0.0.1:8443`，不向公网开放 8443。
+- 证书：通过 acme.sh 和 Let's Encrypt HTTP-01 申请 ECDSA P-384 证书；不需要 Cloudflare API Token。
+- 网络影响：不修改 SSH 配置、不清空系统防火墙规则、不修改 UDP 443 或其他 HY2 UDP 端口。
+- 性能取舍：不自动启用 BBR，不修改系统默认 TCP congestion control 或 qdisc。
 
-- 一台 Debian / Ubuntu、使用 systemd 的 VPS，并具有你选择的公网 IPv4 和/或 IPv6。
-- 一个由你控制的域名。Cloudflare 使用 DNS only（灰云），不要开启橙云代理。
-- DNS 记录必须直接指向 VPS：IPv4 模式要求只有正确的 A 记录；IPv6 模式要求只有正确的 AAAA 记录；双栈模式要求 A 和 AAAA 分别指向 VPS 对应地址。
-- 确认 TCP 80、TCP 443、当前 SSH TCP 端口没有被无关程序占用。
-- 云厂商安全组/上游防火墙必须放行所选地址族的 TCP 80、TCP 443 和 SSH 端口。请特别确认当前 SSH 会话使用的地址族在本次选择中被包含，避免因其他既有防火墙策略而失去远程连接。
+## 工作流程
 
-脚本会安装系统软件包，并从 XTLS/Xray 官方安装脚本及 acme.sh 项目获取安装程序。执行前请自行审阅来源和内容。
+```text
+客户端
+  │ VLESS + REALITY + Vision
+  │ TCP 443
+  ▼
+VPS 公网地址
+  ▼
+Xray REALITY 入站
+  ├─ REALITY 验证成功 → Vision → Xray 出站
+  └─ 未通过验证       → 127.0.0.1:8443 Nginx TLS 回落
+```
 
-## 2. 运行
+REALITY 回落网页只是本机 Nginx 返回的站点内容，不是独立的抗封锁机制，也不能保证主动探测无法识别。
+
+## 功能
+
+### 系统与网络
+
+- 支持 Debian / Ubuntu、systemd、amd64 / arm64。
+- 自动检测公网 IPv4 / IPv6，可选择 IPv4、IPv6 或双栈监听。
+- 双栈模式下可选择 Xray 出站固定使用 IPv4 或 IPv6。
+- 交互确认当前 SSH TCP 端口；仅在项目专属防火墙链中放行，不修改 sshd。
+- 检查域名 DNS 解析结果与 VPS 公网地址是否匹配。
+- 检查 UFW / firewalld 等防火墙管理冲突；遇到不支持的现有防火墙环境时停止，而不是强行覆盖。
+
+### Xray 与客户端
+
+- 通过 XTLS 官方 Xray-install 安装 Xray-core；最低版本门槛为 `26.9.9`，安装器安装其当前提供的版本。
+- 自动生成 REALITY X25519 密钥、Short ID 和 VLESS UUID。
+- 支持生成 1–100 个客户端账号、标准 `vless://` 分享链接和 PNG 二维码。
+- 使用 `xtls-rprx-vision`、TCP / RAW 传输和 Chrome TLS fingerprint。
+- 新建受管 REALITY 入站显式设置 `minClientVer: "1.8.2"`，以兼容当前 Mihomo REALITY 实现所上报的客户端版本号。该设置是兼容性折中，不是抗审查强化参数。
+- 分享链接包含 `support-x25519mlkem768=true`，供支持该 URI 扩展的 Mihomo 版本导入时使用。该参数只是客户端配置提示；实际 TLS 栈仍必须能在 ClientHello 中按要求发送 X25519MLKEM768 key share。
+
+**客户端兼容性是部署前必须验证的事项。** Xray-core v26.9.8 起的 REALITY 握手要求 X25519MLKEM768 key share；仅设置 `minClientVer` 无法代替该密钥交换。反过来，仅设置 `support-x25519mlkem768` 也不能解决客户端版本号低于服务端门槛的问题。
+
+Mihomo 的 REALITY 客户端版本目前为 `1.8.2`，而 Xray-core v26.7.11+ 在未显式设置时会采用更高的默认客户端版本门槛。官方 Mihomo 文档还明确说明不承诺兼容 Xray v26.7.11+。本项目显式设置 `minClientVer: "1.8.2"`，并在分享 URI 中加入 ML-KEM 提示，是为了让支持相应 uTLS 能力的 Mihomo 构建有机会完成握手；这不构成所有 Mihomo 版本都能连接的保证。请先在实际使用的 Mihomo 版本上测试连接并检查日志。
+
+- [Mihomo REALITY 配置说明](https://wiki.metacubex.one/config/proxies/tls/#reality-opts)
+- [Mihomo 关于 Xray 版本兼容性的说明](https://github.com/MetaCubeX/mihomo/issues/3193)
+
+如果必须使用 Mihomo，请先在测试 VPS 上验证实际握手；若当前 Mihomo 构建无法与新版 Xray REALITY 建立连接，不要通过随意降低版本门槛或堆叠伪装参数来掩盖问题。应先选择明确支持该握手行为的客户端/服务端组合，再投入正式使用。
+
+### Nginx 与证书
+
+- 安装 Nginx，并配置 HTTP-01 Webroot。
+- 使用 acme.sh 和 Let's Encrypt 申请 ECDSA P-384 证书。
+- 配置本机 `127.0.0.1:8443` TLS 回落与静态网页。
+- 公网 TCP 80 用于 HTTP-01 证书签发和续期；公网 TCP 443 由 Xray 使用。
+- 回落网页仅用于本地 TLS 回落响应，不应视为隐藏 IP 或防止封锁的保证。
+
+### 防火墙与系统影响
+
+- 使用项目专属 iptables / ip6tables 链管理所需放行规则。
+- 放行安装时确认的 SSH TCP 端口、TCP 80 和 TCP 443。
+- 不修改 INPUT 默认策略，不清空其他防火墙链，不主动关闭其他服务端口。
+- 不添加、不删除、不限制 UDP 443 规则；HY2 等 UDP 服务不由本项目管理。
+- 不修改云厂商安全组。云安全组仍需自行放行所需 TCP 端口。
+- 不修改 SSH 端口或 sshd 配置。
+- 不自动启用 BBR，不写入 sysctl 配置，不修改系统 TCP congestion control 或 qdisc。
+
+### Xray 路由与出站
+
+- 针对本项目管理的 VLESS 入站，添加 `geosite:cn` 和 `geoip:cn` 拦截规则。
+- 其余本项目 VLESS 流量通过专属 freedom 出站，并按安装时选择的地址族固定使用 IPv4 或 IPv6。
+- 脚本会尝试保留原有 Xray 配置中的其他入站、出站和路由规则；同一 Xray 进程中的其他业务仍可能受到 Xray 更新或重启影响。
+
+### 自动更新与备份
+
+- 安装每周日 04:20 运行的 Xray 更新 timer，并加入最多 30 分钟随机延迟。
+- 更新 Xray-core 和 Geo 数据前创建备份。
+- 更新后检查 Xray 版本、Geo 数据文件和配置；失败时尝试恢复旧 Xray 二进制与数据。
+- 更新会重启 Xray 服务；同一 Xray 进程承载的其他入站或协议也可能短暂中断。
+- 备份位于 `/root/vless-reality/backups/`。请预留磁盘空间并定期检查备份占用。
+
+## 环境要求
+
+- Debian 或 Ubuntu，使用 systemd。
+- amd64 或 arm64。
+- root 权限。
+- VPS 至少有一种可用公网地址：IPv4 或 IPv6。
+- 已在 Cloudflare DNS 创建本机子域名，记录设为 DNS only（灰云）。
+- 云厂商安全组 / 云防火墙按实际监听地址族放行：
+  - SSH TCP 端口（安装时确认）
+  - TCP 80（Let's Encrypt HTTP-01）
+  - TCP 443（VLESS + REALITY）
+
+## 安装
 
 以 root 身份执行：
 
 ```bash
-curl -fL --retry 3 \
-  "https://raw.githubusercontent.com/qy3108/vless-reality-auto-install/main/vless-reality-auto-install.sh" \
+apt-get update
+apt-get install -y curl ca-certificates
+bash <(curl -fsSL "https://raw.githubusercontent.com/qy3108/vless-reality-auto-install/main/vless-reality-auto-install.sh")
+```
+
+也可以先下载，再执行：
+
+```bash
+curl -fL "https://raw.githubusercontent.com/qy3108/vless-reality-auto-install/main/vless-reality-auto-install.sh" \
   -o /root/vless-reality-auto-install.sh
 
-chmod 700 /root/vless-reality-auto-install.sh
 bash /root/vless-reality-auto-install.sh
 ```
 
-仓库当前 `main` 分支的脚本文件位于仓库根目录，文件名为 `vless-reality-auto-install.sh`。也可以先通过其他方式将脚本上传到 VPS，再执行：
+安装过程会交互确认地址族、VPS 公网地址、SSH TCP 端口、Cloudflare 子域名、证书通知邮箱、双栈出站地址族以及客户端账号数量和备注前缀。
 
-```bash
-bash /root/vless-reality-auto-install.sh
-```
+## 安装后主要文件
 
-## 3. 监听模式与固定出站模式
-
-安装时先选择 Xray TCP 443 入站监听方式：
-
-| 选择 | 入站监听 | 防火墙受管规则 | 专用 VLESS 出站 |
-|---|---|---|---|
-| 1：IPv4 | IPv4 | 仅 IPv4 | 固定 IPv4（`ForceIPv4`） |
-| 2：IPv6 | IPv6-only | 仅 IPv6 | 固定 IPv6（`ForceIPv6`） |
-| 3：双栈 | IPv4 + IPv6 | IPv4 和 IPv6 | 安装时再选固定 IPv4 或 IPv6 |
-
-双栈模式的第二个选择默认是 IPv4。你可以选择 IPv6；脚本不会把双栈入站误当成双栈出站，也不会让 VLESS 流量在 IPv4/IPv6 之间自动择优切换。
-
-### 固定出站的实现方式
-
-脚本创建独立 outbound：
-
-- tag：`vless-reality-fixed-egress`
-- protocol：`freedom`
-- IPv4 策略：`streamSettings.sockopt.domainStrategy = ForceIPv4`
-- IPv6 策略：`streamSettings.sockopt.domainStrategy = ForceIPv6`
-
-路由只匹配本项目管理的 VLESS inbound：
-
-1. `geosite:cn` 仍走 `block-cn`。
-2. `geoip:cn` 仍走 `block-cn`。
-3. 其余命中该 VLESS inbound 的流量走 `vless-reality-fixed-egress`。
-
-其他 inbound 不会命中这三条专用路由，其他 outbound 和现有无关路由规则会保留。由于第三条是该 VLESS inbound 的兜底规则，原配置中排在它后面的、同样针对这个 VLESS inbound 的自定义路由规则不会再接管该入站流量；这是为了保证该入站的非中国流量始终使用指定地址族。其他入站的规则仍按原配置工作。
-
-**固定地址族的边界：** `ForceIPv4` / `ForceIPv6` 控制 Freedom 出站对目标域名的解析地址族，并不把 IP 字面地址转换成另一种地址。如果目标域名没有所选地址族的记录，连接会失败，不会回退到另一地址族。若请求目标本身是 IPv4 字面地址，而出站固定 IPv6（或反过来），该请求也无法通过此固定出站。该设置本身也不负责在多网卡、多 IPv4 地址或策略路由环境中指定某个具体源 IP。
-
-参考 Xray 官方说明：
-
-- [Sockopt：domainStrategy、ForceIPv4 / ForceIPv6](https://xtls.github.io/en/config/transports/sockopt.html)
-- [Outbound：tag 唯一性及 Freedom 的域名解析策略](https://xtls.github.io/en/config/outbound.html)
-
-## 4. 防火墙行为
-
-脚本为选中的地址族创建/更新 `VLESS_REALITY_IN` 链，并将受管跳转放在对应 `INPUT` 链前部。
-
-- 放行 SSH TCP 端口（安装时确认）、TCP 80、TCP 443。
-- 不添加 UDP 443 放行规则，也不主动修改现有 UDP 443 规则。
-- 保持此前的禁止 ICMP echo-request（ping 请求）行为。
-- IPv6 规则额外明确放行必要的 ICMPv6：目的不可达、Packet Too Big、超时、参数问题、路由器请求/通告、邻居请求/通告；之后才处理 ICMPv6 echo-request。
-- 从双栈重新安装为单栈时，会尝试移除另一地址族中带有本脚本旧版/新版标记的受管链；不会主动清理不属于本脚本的链。
-- 如果发现同名链存在但没有本脚本管理标记，脚本会拒绝清空它。
-
-**重要：这条受管链不是完整的默认拒绝防火墙。** 对未匹配的流量，它使用 `RETURN` 交回系统原有 INPUT 规则继续处理。因此，未选择的地址族不会由本脚本新增 TCP 端口放行规则，但如果 VPS 原有防火墙策略是默认 ACCEPT，或其他服务/防火墙已经开放端口，这些现状不会被本脚本自动封锁。请同时检查云厂商安全组和服务器原有防火墙策略。脚本检测到 UFW 正在运行或 firewalld 正在运行时会停止，避免多套规则管理器互相覆盖。
-
-## 5. 保留与更新
-
-脚本会尽量保留现有 Xray 配置中的无关 inbound、outbound 和 routing 规则；只替换本项目的 `vless-reality-v4-in` / `vless-reality-v6-in`，并管理保留 tag `vless-reality-fixed-egress` 与 `block-cn`。如检测到专用出站 tag 被其他格式的配置占用，脚本会拒绝覆盖。
-
-安装前会在 `/root/vless-reality/backups/` 创建 Xray 相关备份。安装过程中若 Xray 更改后出现错误，脚本会尝试恢复 Xray 二进制、配置、状态文件、Geo 数据、分享文件及 Xray systemd 服务文件。Nginx、ACME、系统软件包和防火墙修改不属于这项 Xray 回滚范围。
-
-脚本还会安装每周定时更新任务：每周日 04:20，随机延迟最多 30 分钟。更新器会备份 Xray 二进制和 Geo 数据，更新后进行版本、Geo 数据和配置测试；失败时尝试回滚。
-
-## 6. 重要文件与服务
-
-| 项目 | 路径 / 名称 |
+| 内容 | 路径 / 名称 |
 |---|---|
 | Xray 配置 | `/usr/local/etc/xray/config.json` |
-| Xray 状态、密钥及客户端 UUID | `/root/vless-reality/state.json` |
+| 私钥、UUID、Short ID 状态 | `/root/vless-reality/state.json` |
 | 分享链接和二维码 | `/root/vless-reality/share/` |
-| 安装/更新备份 | `/root/vless-reality/backups/` |
+| 备份目录 | `/root/vless-reality/backups/` |
 | 防火墙脚本 | `/usr/local/sbin/vless-reality-firewall` |
 | 防火墙服务 | `vless-reality-firewall.service` |
-| 自动更新脚本 | `/usr/local/sbin/vless-reality-xray-update` |
-| 自动更新定时器 | `vless-reality-xray-update.timer` |
-| Nginx ACME HTTP 配置 | `/etc/nginx/conf.d/vless-reality-acme-http.conf` |
-| Nginx 本机 TLS 回落配置 | `/etc/nginx/conf.d/vless-reality-fallback.conf` |
+| 更新脚本 | `/usr/local/sbin/vless-reality-xray-update` |
+| 更新服务 | `vless-reality-xray-update.service` |
+| 更新定时器 | `vless-reality-xray-update.timer` |
+| Nginx 网站目录 | `/var/www/vless-reality/` |
+| Nginx 回落配置 | `/etc/nginx/conf.d/vless-reality-fallback.conf` |
+| ACME 证书目录 | `/root/.acme.sh/` |
 
-常用检查命令：
+`state.json`、Xray 配置、REALITY 私钥、客户端 UUID、分享链接和二维码均属于敏感信息。不要将它们上传到公开仓库或发送给不可信的人。
+
+## 常用检查命令
 
 ```bash
+# Xray 服务状态
 systemctl status xray --no-pager
-systemctl status nginx --no-pager
-systemctl status vless-reality-firewall --no-pager
-systemctl list-timers vless-reality-xray-update.timer
-xray run -test -config /usr/local/etc/xray/config.json
+
+# Xray 日志
 journalctl -u xray -n 100 --no-pager
+
+# 检查 Xray 配置
+/usr/local/bin/xray run -test -config /usr/local/etc/xray/config.json
+
+# 查看 TCP 443 监听
+ss -lntp | grep ':443'
+
+# 检查 Nginx 配置
+nginx -t
+systemctl status nginx --no-pager
+
+# 查看自动更新定时器
+systemctl list-timers vless-reality-xray-update.timer
+
+# 查看项目防火墙链
+iptables -S vless-reality-managed-v2-v4
+ip6tables -S vless-reality-managed-v2-v6
 ```
 
-## 7. 注意事项
+## 性能、隐蔽性与可用性原则
 
-- 不要把 `/root/vless-reality/state.json`、REALITY 私钥或客户端分享链接公开上传。分享链接和二维码相当于客户端凭据。
-- Cloudflare 必须保持 DNS only；证书申请和域名解析检查要求域名直接解析到 VPS。
-- IPv4/IPv6 模式选择会同时影响 Xray 入站监听、Nginx ACME HTTP 监听及本脚本生成的防火墙规则。更换模式时请同步调整 A/AAAA 记录及云安全组。
-- IPv6-only VPS 必须具备可用的 IPv6 默认路由和上游连通性。仅有 IPv6 地址但没有可用路由，不能正常提供服务。
-- 脚本会把系统级 DNS 解析结果用于验证 A/AAAA 记录；DNS 缓存、递归解析器或记录尚未传播可能导致验证失败。
-- 当前回落站点只是脚本生成的默认静态 Welcome 页面。自定义真实网站内容回落不属于本版本范围。
-- 当前未增加 HY2 模块，也不会主动调整 UDP 443。
+- 不额外叠加代理中转、随机填充、流量膨胀或包分片，避免引入额外延迟、CPU 消耗和带宽开销。
+- 不因“伪装”目的频繁更换 SNI、随意轮换 TLS fingerprint 或堆叠多层传输协议。
+- 不自动修改 BBR、qdisc 或其他系统级网络参数；如需调整，应单独测试并评估对 VPS 其他 TCP 服务的影响。
+- REALITY 不会自动提高线路速度。实际体验取决于 VPS 带宽、路由、丢包、拥塞、客户端实现和目标网站。
+- IP 是否被封锁并不只由协议决定；IP/ASN 声誉、机房和线路等因素同样重要。任何人都无法保证 IP 永不被封。
 
-## 8. 本版本验证范围
+## 部署注意事项
 
-交付前进行了以下静态/模拟检查：
+1. 建议先在一台测试 VPS 上完成安装、证书签发、客户端握手、回落测试和更新测试，再部署到正式节点。
+2. 不要未经检查就在承载复杂 Xray、Nginx 或防火墙业务的服务器上运行。
+3. 本地防火墙与云厂商安全组是两套独立规则，必须分别检查。
+4. 安装或更新 Xray 会影响同一进程承载的其他业务，维护前应安排窗口。
+5. 使用者应自行确认部署和使用符合所在地适用法律法规。
 
-- 主安装脚本、生成的防火墙子脚本和自动更新子脚本均通过 `bash -n` 语法检查。
-- 脚本内嵌的 14 个 Python heredoc 全部通过语法解析。
-- 使用模拟 Xray 配置验证：专用 Freedom outbound 会生成正确 `ForceIPv4` / `ForceIPv6` 策略；VLESS 受管路由按“国内拦截在前、固定出站兜底在后”的顺序生成；切换出站地址族时保留模拟配置中的无关 outbound 和无关 routing 规则。
-- 使用模拟的 `iptables` / `ip6tables` 命令验证 IPv4、IPv6、双栈三个模式的规则调用范围；该测试不是实际内核防火墙测试。
+## 参考文档
 
-**没有在真实 VPS 上执行安装、签发证书、启动服务或验证公网连通性。** 部署前仍应先做好 VPS 快照/备份，并确认云安全组规则。建议先在测试 VPS 上完整安装验证，再用于正式服务器。
+- [Xray-core](https://github.com/XTLS/Xray-core)
+- [Xray-install](https://github.com/XTLS/Xray-install)
+- [Xray REALITY 配置文档](https://xtls.github.io/config/transports/reality.html)
+- [Mihomo REALITY 配置文档](https://wiki.metacubex.one/config/proxies/tls/#reality-opts)
