@@ -1206,7 +1206,7 @@ PY
     local file link png n=0
     while IFS= read -r -d '' file; do
         link="$(cat "$file")"
-        png="\${file%.txt}.png"
+        png="${file%.txt}.png"
         qrencode -o "$png" -s 10 -m 4 -l H "$link" || die "二维码生成失败：$png"
         [[ -s "$png" ]] || die "二维码文件为空：$png"
         chmod 600 "$file" "$png"
@@ -1242,7 +1242,7 @@ reality=item.get('streamSettings',{}).get('realitySettings',{})
 names=reality.get('serverNames',[])
 if item.get('protocol')!='vless' or item.get('streamSettings',{}).get('security')!='reality' or not names:
     raise SystemExit('受管入站不是有效的 VLESS REALITY 配置')
-print(names[0]+'\\t'+str(item.get('port',443)))
+print(names[0]+'\t'+str(item.get('port',443)))
 PY
 )" || die '无法从现有 Xray 配置读取节点域名和端口。'
 
@@ -1334,7 +1334,7 @@ EOF
     show_qr
 }
 
-case "\${1:-}" in
+case "${1:-}" in
     --export-clients)
         [[ $# -eq 1 ]] || die '用法：--export-clients'
         export_clients_existing
