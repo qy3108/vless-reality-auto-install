@@ -368,14 +368,54 @@ EOF
     systemctl reload nginx.service
 }
 
+install_acme_sh() {
+    local archive="$TMP_DIR/acme.sh-master.tar.gz"
+    local source_dir="$TMP_DIR/acme.sh-master"
+    local url
+    local downloaded=0
+    local -a install_args
+
+    # Avoid get.acme.sh's nested raw.githubusercontent.com | sh pipeline.
+    # Download the official GitHub source archive first, validate it, then
+    # install from the extracted local source tree.
+    for url in \
+        'https://github.com/acmesh-official/acme.sh/archive/refs/heads/master.tar.gz' \
+        'https://codeload.github.com/acmesh-official/acme.sh/tar.gz/refs/heads/master'; do
+        log "下载官方 acme.sh 源码包：$url"
+        if curl -fLsS --retry 2 --connect-timeout 10 --max-time 180 "$url" -o "$archive"; then
+            if tar -tzf "$archive" 2>/dev/null | grep -qx 'acme.sh-master/acme.sh'; then
+                downloaded=1
+                break
+            fi
+            warn '下载内容不是有效的 acme.sh 官方源码压缩包，尝试备用下载地址。'
+        else
+            warn '官方源码包下载失败，尝试备用下载地址。'
+        fi
+        rm -f "$archive"
+    done
+    (( downloaded == 1 )) || die '无法下载有效的 acme.sh 官方源码包；请检查 VPS 到 github.com / codeload.github.com 的 HTTPS 连接。'
+
+    tar -xzf "$archive" -C "$TMP_DIR" || die 'acme.sh 源码包解压失败。'
+    [[ -s "$source_dir/acme.sh" && -d "$source_dir/dnsapi" && -d "$source_dir/deploy" ]] || die 'acme.sh 源码包缺少必要文件。'
+    [[ "$(head -n 1 "$source_dir/acme.sh")" == '#!/usr/bin/env sh' ]] || die 'acme.sh 主程序文件头校验失败。'
+    sh -n "$source_dir/acme.sh" || die 'acme.sh 主程序语法检查失败。'
+
+    install_args=(--install --home "$ACME_HOME" --no-profile)
+    [[ -z "$EMAIL" ]] || install_args+=(-m "$EMAIL")
+    log '从已验证的本地源码安装 acme.sh，并保留自动续期 cron。'
+    (
+        cd "$source_dir"
+        ./acme.sh "${install_args[@]}"
+    ) || die 'acme.sh 本地安装失败。'
+
+    [[ -x "$ACME_BIN" ]] || die 'acme.sh 安装完成后未找到可执行文件。'
+    "$ACME_BIN" --version
+}
+
 issue_certificate() {
     log "检查 Let's Encrypt ECDSA P-384 证书：$DOMAIN"
     if [[ ! -x "$ACME_BIN" ]]; then
-        if [[ -n "$EMAIL" ]]; then
-            curl -fsSL --retry 3 https://get.acme.sh | sh -s "email=$EMAIL"
-        else
-            curl -fsSL --retry 3 https://get.acme.sh | sh
-        fi
+        install_acme_sh
     fi
     [[ -x "$ACME_BIN" ]] || die 'acme.sh 安装失败。'
     "$ACME_BIN" --set-default-ca --server letsencrypt
