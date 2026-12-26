@@ -2,9 +2,9 @@
 
 面向 Debian / Ubuntu VPS 的 Xray 自动部署脚本，提供 VLESS + REALITY + XTLS Vision，使用 TCP 443 对外提供服务，并由本机 Nginx 处理 REALITY 回落请求。
 
-本项目的设计目标是保持传输路径简洁：不叠加额外代理层、不主动填充流量、不做随机分片，也不擅自修改系统 TCP 拥塞控制参数。优先考虑连接稳定性、延迟和实际吞吐，同时避免把“伪装参数越多越好”当作设计原则。
+项目设计重点是保持网络路径简单：不叠加额外代理层、不主动填充流量、不做随机分片，也不擅自修改系统 TCP 拥塞控制参数。优先考虑连接稳定性、延迟和实际吞吐，不把“伪装参数越多越好”当作设计原则。
 
-> **重要：没有任何配置可以保证流量不可识别或 VPS IP 永不被封锁。** REALITY 只能提供特定的握手与回落机制，实际可用性仍受 IP/ASN 声誉、机房线路、目标域名、网络环境、流量行为和客户端实现影响。请不要将本项目理解为“免封”或“不可检测”方案。
+> **重要：没有任何配置可以保证流量不可识别或 VPS IP 永不被封锁。** REALITY 提供特定的握手与回落机制，实际可用性仍受 IP/ASN 声誉、机房线路、目标域名、网络环境、流量行为和客户端实现影响。请勿将本项目理解为“免封”或“不可检测”方案。
 
 ## 设计概览
 
@@ -13,7 +13,7 @@
 - 域名：每台 VPS 使用独立子域名作为连接地址和 REALITY SNI。
 - DNS：Cloudflare DNS only（灰云），A / AAAA 记录指向对应 VPS 公网地址。
 - 回落：Nginx TLS 回落仅监听 `127.0.0.1:8443`，不向公网开放 8443。
-- 证书：通过 acme.sh 和 Let's Encrypt HTTP-01 申请 ECDSA P-384 证书；不需要 Cloudflare API Token。
+- 证书：acme.sh + Let's Encrypt HTTP-01，ECDSA P-384；不需要 Cloudflare API Token。
 - 网络影响：不修改 SSH 配置、不清空系统防火墙规则、不修改 UDP 443 或其他 HY2 UDP 端口。
 - 性能取舍：不自动启用 BBR，不修改系统默认 TCP congestion control 或 qdisc。
 
@@ -37,46 +37,89 @@ REALITY 回落网页只是本机 Nginx 返回的站点内容，不是独立的�
 
 ### 系统与网络
 
-- 支持 Debian / Ubuntu、systemd、amd64 / arm64。
+- 支持 Debian / Ubuntu 和 systemd。
 - 自动检测公网 IPv4 / IPv6，可选择 IPv4、IPv6 或双栈监听。
 - 双栈模式下可选择 Xray 出站固定使用 IPv4 或 IPv6。
 - 交互确认当前 SSH TCP 端口；仅在项目专属防火墙链中放行，不修改 sshd。
 - 检查域名 DNS 解析结果与 VPS 公网地址是否匹配。
-- 检查 UFW / firewalld 等防火墙管理冲突；遇到不支持的现有防火墙环境时停止，而不是强行覆盖。
+- UFW 或 firewalld 正在运行时停止安装，避免同时由多套防火墙管理方式接管规则。
 
-### Xray 与客户端
+### Xray 与服务端
 
 - 通过 XTLS 官方 Xray-install 安装 Xray-core；最低版本门槛为 `26.9.9`，安装器安装其当前提供的版本。
 - 自动生成 REALITY X25519 密钥、Short ID 和 VLESS UUID。
-- 支持生成 1–100 个客户端账号、标准 `vless://` 分享链接和 PNG 二维码。
-- 使用 `xtls-rprx-vision`、TCP / RAW 传输和 Chrome TLS fingerprint。
-- 新建受管 REALITY 入站显式设置 `minClientVer: "1.8.2"`，以兼容当前 Mihomo REALITY 实现所上报的客户端版本号。该设置是兼容性折中，不是抗审查强化参数。
-- 分享链接包含 `support-x25519mlkem768=true`，供支持该 URI 扩展的 Mihomo 版本导入时使用。该参数只是客户端配置提示；实际 TLS 栈仍必须能在 ClientHello 中按要求发送 X25519MLKEM768 key share。
+- 支持创建 1–100 个客户端账号；已有客户端 UUID 会保留，不会自动删除。
+- 使用 `xtls-rprx-vision`、RAW 传输和 Chrome TLS fingerprint。
+- 新建受管 REALITY 入站显式设置 `minClientVer: "1.8.2"`。这是当前脚本采用的服务端兼容性门槛，不是客户端版本号，也不是抗审查强化参数。
+- Xray 配置会保留非本项目管理的其他入站、出站和路由项目；同一 Xray 进程重启或更新时，其他业务仍可能短暂中断。
 
-**客户端兼容性是部署前必须验证的事项。** Xray-core v26.9.8 起的 REALITY 握手要求 X25519MLKEM768 key share；仅设置 `minClientVer` 无法代替该密钥交换。反过来，仅设置 `support-x25519mlkem768` 也不能解决客户端版本号低于服务端门槛的问题。
+### 客户端文件导出
 
-Mihomo 的 REALITY 客户端版本目前为 `1.8.2`，而 Xray-core v26.7.11+ 在未显式设置时会采用更高的默认客户端版本门槛。官方 Mihomo 文档还明确说明不承诺兼容 Xray v26.7.11+。本项目显式设置 `minClientVer: "1.8.2"`，并在分享 URI 中加入 ML-KEM 提示，是为了让支持相应 uTLS 能力的 Mihomo 构建有机会完成握手；这不构成所有 Mihomo 版本都能连接的保证。请先在实际使用的 Mihomo 版本上测试连接并检查日志。
+每个客户端会生成一套文件，统一保存在：
 
-- [Mihomo REALITY 配置说明](https://wiki.metacubex.one/config/proxies/tls/#reality-opts)
-- [Mihomo 关于 Xray 版本兼容性的说明](https://github.com/MetaCubeX/mihomo/issues/3193)
+```text
+/root/vless-reality/share/
+├── README.txt
+├── client-01.txt
+├── client-01.png
+├── client-01-xray.json
+├── client-01-mihomo.yaml
+└── client-01-details.txt
+```
 
-如果必须使用 Mihomo，请先在测试 VPS 上验证实际握手；若当前 Mihomo 构建无法与新版 Xray REALITY 建立连接，不要通过随意降低版本门槛或堆叠伪装参数来掩盖问题。应先选择明确支持该握手行为的客户端/服务端组合，再投入正式使用。
+账号数量大于 1 时，会继续生成 `client-02-*`、`client-03-*` 等文件。每个账号独立使用自己的 UUID。
+
+| 文件 | 用途 |
+|---|---|
+| `client-XX.txt` | 标准 `vless://` 分享链接，供支持 VLESS + REALITY + Vision 的客户端导入 |
+| `client-XX.png` | 对应分享链接二维码 |
+| `client-XX-xray.json` | 完整 Xray 客户端 JSON，包含本机 SOCKS5 和 HTTP 入站 |
+| `client-XX-mihomo.yaml` | Mihomo 最小独立配置文件，包含节点、代理组和默认代理规则 |
+| `client-XX-details.txt` | 中文参数清单、文件用途和兼容性说明 |
+| `README.txt` | 当前服务器地址、SNI、客户端文件清单和注意事项 |
+
+#### Shadowrocket（小火箭）与 V2RayN
+
+小火箭、V2RayN 以及其他支持标准 VLESS 分享 URI 的客户端，优先使用 `client-XX.png` 扫码，或复制 `client-XX.txt` 中的 `vless://` 链接导入。分享链接中包含 UUID、端口、Flow、SNI、指纹、公钥和 Short ID。
+
+不同客户端支持的 URI 扩展参数可能不同；客户端不识别某个可选扩展参数时，不代表基础 VLESS URI 的其他字段也无效。遇到连接失败应以客户端实际支持的 REALITY 握手能力为准。
+
+#### Xray 客户端 JSON
+
+`client-XX-xray.json` 是独立的 Xray 客户端配置，不是服务端配置。它默认在本机开放：
+
+- SOCKS5：`127.0.0.1:10808`
+- HTTP：`127.0.0.1:10809`
+
+将文件放到安装了 Xray-core 的客户端设备，使用对应版本的 Xray-core 启动即可。配置内的 REALITY `password` 字段存放服务端公钥；当前 Xray 文档使用 `password` 作为客户端字段名称，旧名称为 `publicKey`。
+
+#### Mihomo YAML 与版本限制
+
+`client-XX-mihomo.yaml` 是一个最小独立配置，默认 mixed-port 为 `7890`，包含一个 VLESS 节点和一个 `PROXY` 选择组。可以作为独立配置导入；合并到已有 Mihomo 配置时，应将 `proxies` 下的节点条目放入现有 `proxies`，并将节点名称加入自己的代理组。
+
+**重要兼容限制：** 当前 Mihomo 官方 REALITY 文档明确说明，不保证兼容 Xray-core `26.7.11` 及以上版本的 REALITY 服务端。本项目 Xray 最低版本为 `26.9.9`，因此导出的 Mihomo YAML 只能视为按 Mihomo 当前字段格式生成的配置模板，不能据此保证握手成功。服务端的 `minClientVer: "1.8.2"` 不能绕过这项兼容限制。请先用实际 Mihomo 版本测试；如果不能连接，不要继续盲目修改 UUID、SNI 或 Short ID。
+
+分享 URI 和 Mihomo YAML 包含 `support-x25519mlkem768` 选项。它表示客户端密钥交换能力提示，不等于服务端和客户端组合已通过握手兼容测试。
+
+参考：
+- [Xray REALITY 客户端配置](https://xtls.github.io/config/transports/reality.html)
+- [Mihomo REALITY 配置与兼容性说明](https://wiki.metacubex.one/en/config/proxies/tls/)
+- [Mihomo 关于 Xray REALITY 兼容性的说明](https://github.com/MetaCubeX/mihomo/issues/3193)
 
 ### Nginx 与证书
 
 - 安装 Nginx，并配置 HTTP-01 Webroot。
-- 直接下载 acmesh-official/acme.sh 的官方主程序，优先使用 `raw.githubusercontent.com`，失败时尝试 jsDelivr 镜像。
-- 下载后检查文件大小、官方脚本 shebang、版本字段，并执行 `sh -n` 语法检查；不把未经校验的下载内容通过 shell 管道执行。
-- 本项目只使用 HTTP-01 Webroot，因此只安装 acme.sh 核心脚本，并创建空的可选插件目录；不包含 DNS API、部署钩子和通知插件。
-- 安装到 `/root/.acme.sh/`，保留 acme.sh 自带的每日证书续期 cron；不依赖 GitHub 压缩包下载和 `get.acme.sh` 的二次下载流程。
-- 使用 acme.sh 和 Let's Encrypt HTTP-01 申请 ECDSA P-384 证书。
-- 配置本机 `127.0.0.1:8443` TLS 回落与静态网页。
+- 直接下载 acmesh-official/acme.sh 官方主程序，优先使用 `raw.githubusercontent.com`，失败时尝试 jsDelivr 镜像。
+- 下载后检查文件大小、shebang、版本字段，并执行 `sh -n` 语法检查；不把未经校验的下载内容通过 shell 管道执行。
+- 本项目只使用 HTTP-01 Webroot，因此仅安装 acme.sh 核心脚本并创建空的可选插件目录；不使用 DNS API 插件。
+- 安装到 `/root/.acme.sh/`，保留 acme.sh 自带的每日证书续期 cron。
+- 申请 ECDSA P-384 证书并部署到 Nginx 回落使用的证书目录。
 - 公网 TCP 80 用于 HTTP-01 证书签发和续期；公网 TCP 443 由 Xray 使用。
-- 回落网页仅用于本地 TLS 回落响应，不应视为隐藏 IP 或防止封锁的保证。
+- 回落网页仅用于本机 TLS 回落响应，不应视为隐藏 IP 或防止封锁的保证。
 
 ### 防火墙与系统影响
 
-- 使用项目专属 iptables / ip6tables 链管理所需放行规则。
+- 使用项目专属 iptables / ip6tables 链管理所需 INPUT 规则。
 - 放行安装时确认的 SSH TCP 端口、TCP 80 和 TCP 443。
 - 不修改 INPUT 默认策略，不清空其他防火墙链，不主动关闭其他服务端口。
 - 不添加、不删除、不限制 UDP 443 规则；HY2 等 UDP 服务不由本项目管理。
@@ -88,7 +131,7 @@ Mihomo 的 REALITY 客户端版本目前为 `1.8.2`，而 Xray-core v26.7.11+ �
 
 - 针对本项目管理的 VLESS 入站，添加 `geosite:cn` 和 `geoip:cn` 拦截规则。
 - 其余本项目 VLESS 流量通过专属 freedom 出站，并按安装时选择的地址族固定使用 IPv4 或 IPv6。
-- 脚本会尝试保留原有 Xray 配置中的其他入站、出站和路由规则；同一 Xray 进程中的其他业务仍可能受到 Xray 更新或重启影响。
+- 不会因此改变 VPS 其他 Xray 入站业务的出站策略；但更新或重启 Xray 进程可能影响同一进程承载的其他业务。
 
 ### 自动更新与备份
 
@@ -101,7 +144,6 @@ Mihomo 的 REALITY 客户端版本目前为 `1.8.2`，而 Xray-core v26.7.11+ �
 ## 环境要求
 
 - Debian 或 Ubuntu，使用 systemd。
-- amd64 或 arm64。
 - root 权限。
 - VPS 至少有一种可用公网地址：IPv4 或 IPv6。
 - 已在 Cloudflare DNS 创建本机子域名，记录设为 DNS only（灰云）。
@@ -123,21 +165,44 @@ bash <(curl -fsSL "https://raw.githubusercontent.com/qy3108/vless-reality-auto-i
 也可以先下载，再执行：
 
 ```bash
-curl -fL "https://raw.githubusercontent.com/qy3108/vless-reality-auto-install/main/vless-reality-auto-install.sh" \
+curl -fL "https://raw.githubusercontent.com/qy3108/vless-reality-auto-install/main/vless-reality-auto-install.sh" \\
   -o /root/vless-reality-auto-install.sh
 
 bash /root/vless-reality-auto-install.sh
 ```
 
-安装过程会交互确认地址族、VPS 公网地址、SSH TCP 端口、Cloudflare 子域名、证书通知邮箱、双栈出站地址族以及客户端账号数量和备注前缀。
+安装过程会交互确认 SSH TCP 端口、监听地址族、VPS 公网地址、Cloudflare 子域名、证书通知邮箱、双栈出站地址族以及客户端账号数量和备注前缀。
+
+## 在已安装的 VPS 上单独重新生成客户端文件
+
+如果服务端已经搭建完成，只是旧版本目录里只有 `.txt` 和 `.png`，不需要重新安装、不需要重启 Xray。使用最新脚本的导出模式：
+
+```bash
+bash <(curl -fsSL "https://raw.githubusercontent.com/qy3108/vless-reality-auto-install/main/vless-reality-auto-install.sh") --export-clients
+```
+
+该模式仅读取：
+
+- `/root/vless-reality/state.json`
+- `/usr/local/etc/xray/config.json`
+
+并在 `/root/vless-reality/share/` 重新生成客户端链接、二维码、Xray JSON、Mihomo YAML 和中文参数说明。它不会申请证书、修改防火墙、安装/更新 Xray 或重启服务。需要系统已有 `python3` 和 `qrencode`。
+
+查看导出结果：
+
+```bash
+ls -lah /root/vless-reality/share/
+cat /root/vless-reality/share/README.txt
+cat /root/vless-reality/share/client-01-details.txt
+```
 
 ## 安装后主要文件
 
 | 内容 | 路径 / 名称 |
 |---|---|
-| Xray 配置 | `/usr/local/etc/xray/config.json` |
-| 私钥、UUID、Short ID 状态 | `/root/vless-reality/state.json` |
-| 分享链接和二维码 | `/root/vless-reality/share/` |
+| Xray 服务端配置 | `/usr/local/etc/xray/config.json` |
+| REALITY 私钥、客户端 UUID 和状态 | `/root/vless-reality/state.json` |
+| 客户端分享与完整导出文件 | `/root/vless-reality/share/` |
 | 备份目录 | `/root/vless-reality/backups/` |
 | 防火墙脚本 | `/usr/local/sbin/vless-reality-firewall` |
 | 防火墙服务 | `vless-reality-firewall.service` |
@@ -148,7 +213,7 @@ bash /root/vless-reality-auto-install.sh
 | Nginx 回落配置 | `/etc/nginx/conf.d/vless-reality-fallback.conf` |
 | ACME 证书目录 | `/root/.acme.sh/` |
 
-`state.json`、Xray 配置、REALITY 私钥、客户端 UUID、分享链接和二维码均属于敏感信息。不要将它们上传到公开仓库或发送给不可信的人。
+`state.json` 和 Xray 服务端配置包含 REALITY 私钥等高度敏感信息。客户端导出文件包含 UUID 和节点连接资料。不要将这些文件上传到公开仓库或发送给不可信的人。客户端文件默认设置为仅 root 可读写（权限 `0600`）。
 
 ## 常用检查命令
 
@@ -159,7 +224,7 @@ systemctl status xray --no-pager
 # Xray 日志
 journalctl -u xray -n 100 --no-pager
 
-# 检查 Xray 配置
+# 检查 Xray 服务端配置
 /usr/local/bin/xray run -test -config /usr/local/etc/xray/config.json
 
 # 查看 TCP 443 监听
@@ -173,8 +238,11 @@ systemctl status nginx --no-pager
 systemctl list-timers vless-reality-xray-update.timer
 
 # 查看项目防火墙链
-iptables -S vless-reality-managed-v2-v4
-ip6tables -S vless-reality-managed-v2-v6
+iptables -S VLESS_REALITY_IN
+ip6tables -S VLESS_REALITY_IN
+
+# 单独重新生成客户端导出文件
+bash <(curl -fsSL "https://raw.githubusercontent.com/qy3108/vless-reality-auto-install/main/vless-reality-auto-install.sh") --export-clients
 ```
 
 ## 性能、隐蔽性与可用性原则
@@ -198,4 +266,4 @@ ip6tables -S vless-reality-managed-v2-v6
 - [Xray-core](https://github.com/XTLS/Xray-core)
 - [Xray-install](https://github.com/XTLS/Xray-install)
 - [Xray REALITY 配置文档](https://xtls.github.io/config/transports/reality.html)
-- [Mihomo REALITY 配置文档](https://wiki.metacubex.one/config/proxies/tls/#reality-opts)
+- [Mihomo REALITY 配置文档](https://wiki.metacubex.one/en/config/proxies/tls/)
