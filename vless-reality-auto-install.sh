@@ -369,40 +369,47 @@ EOF
 }
 
 install_acme_sh() {
-    local archive="$TMP_DIR/acme.sh-master.tar.gz"
-    local source_dir="$TMP_DIR/acme.sh-master"
-    local url
-    local downloaded=0
-    local -a install_args
+    local core="$TMP_DIR/acme.sh"
+    local source_dir="$TMP_DIR/acme.sh-source"
+    local url source_version downloaded=0
 
-    # Avoid get.acme.sh's nested raw.githubusercontent.com | sh pipeline.
-    # Download the official GitHub source archive first, validate it, then
-    # install from the extracted local source tree.
+    # This project uses HTTP-01 webroot only. Download the official acme.sh
+    # core script directly; avoid GitHub archive/codeload endpoints which may
+    # return HTML/error bodies on some VPS networks despite HTTP 200 responses.
     for url in \
-        'https://github.com/acmesh-official/acme.sh/archive/refs/heads/master.tar.gz' \
-        'https://codeload.github.com/acmesh-official/acme.sh/tar.gz/refs/heads/master'; do
-        log "下载官方 acme.sh 源码包：$url"
-        if curl -fLsS --retry 2 --connect-timeout 10 --max-time 180 "$url" -o "$archive"; then
-            if tar -tzf "$archive" 2>/dev/null | grep -qx 'acme.sh-master/acme.sh'; then
+        'https://raw.githubusercontent.com/acmesh-official/acme.sh/master/acme.sh' \
+        'https://cdn.jsdelivr.net/gh/acmesh-official/acme.sh@master/acme.sh'; do
+        log "下载官方 acme.sh 主程序：$url"
+        rm -f "$core"
+        if curl -fLsS --retry 2 --connect-timeout 10 --max-time 180 "$url" -o "$core"; then
+            if [[ -s "$core" ]] &&
+               (( $(wc -c < "$core") >= 100000 )) &&
+               [[ "$(head -n 1 "$core")" == '#!/usr/bin/env sh' ]] &&
+               grep -Eq '^VER=[0-9]+\.[0-9]+\.[0-9]+' "$core" &&
+               sh -n "$core"; then
                 downloaded=1
                 break
             fi
-            warn '下载内容不是有效的 acme.sh 官方源码压缩包，尝试备用下载地址。'
+            warn '下载内容不是完整、可执行的官方 acme.sh 主程序，尝试备用源。'
         else
-            warn '官方源码包下载失败，尝试备用下载地址。'
+            warn '官方 acme.sh 主程序下载失败，尝试备用源。'
         fi
-        rm -f "$archive"
     done
-    (( downloaded == 1 )) || die '无法下载有效的 acme.sh 官方源码包；请检查 VPS 到 github.com / codeload.github.com 的 HTTPS 连接。'
+    (( downloaded == 1 )) || die '无法下载有效的 acme.sh 官方主程序；请检查 VPS 到 raw.githubusercontent.com / cdn.jsdelivr.net 的 HTTPS 连接。'
 
-    tar -xzf "$archive" -C "$TMP_DIR" || die 'acme.sh 源码包解压失败。'
-    [[ -s "$source_dir/acme.sh" && -d "$source_dir/dnsapi" && -d "$source_dir/deploy" ]] || die 'acme.sh 源码包缺少必要文件。'
-    [[ "$(head -n 1 "$source_dir/acme.sh")" == '#!/usr/bin/env sh' ]] || die 'acme.sh 主程序文件头校验失败。'
-    sh -n "$source_dir/acme.sh" || die 'acme.sh 主程序语法检查失败。'
+    source_version="$(sed -n 's/^VER=//p' "$core" | head -n 1)"
+    log "已验证 acme.sh 主程序版本：$source_version"
 
+    # acme.sh's --install copies optional plugin directories when present.
+    # This installer only uses --webroot (HTTP-01), so empty directories are
+    # sufficient and no DNS/deploy/notification plugins are required.
+    install -d -m 0700 "$source_dir/dnsapi" "$source_dir/deploy" "$source_dir/notify"
+    install -m 0700 "$core" "$source_dir/acme.sh"
+
+    local -a install_args
     install_args=(--install --home "$ACME_HOME" --no-profile)
     [[ -z "$EMAIL" ]] || install_args+=(-m "$EMAIL")
-    log '从已验证的本地源码安装 acme.sh，并保留自动续期 cron。'
+    log '从已验证的本地 acme.sh 主程序安装，并配置自动续期 cron。'
     (
         cd "$source_dir"
         ./acme.sh "${install_args[@]}"
