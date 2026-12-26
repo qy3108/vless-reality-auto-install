@@ -159,13 +159,14 @@ REALITY 回落网页只是本机 Nginx 返回的站点内容，不是独立的�
 ```bash
 apt-get update
 apt-get install -y curl ca-certificates
-bash <(curl -fsSL "https://raw.githubusercontent.com/qy3108/vless-reality-auto-install/main/vless-reality-auto-install.sh")
+curl -fL -H 'Cache-Control: no-cache' "https://raw.githubusercontent.com/qy3108/vless-reality-auto-install/main/vless-reality-auto-install.sh" -o /root/vless-reality-auto-install.sh
+bash /root/vless-reality-auto-install.sh
 ```
 
 也可以先下载，再执行：
 
 ```bash
-curl -fL "https://raw.githubusercontent.com/qy3108/vless-reality-auto-install/main/vless-reality-auto-install.sh" \\
+curl -fL "https://raw.githubusercontent.com/qy3108/vless-reality-auto-install/main/vless-reality-auto-install.sh" \
   -o /root/vless-reality-auto-install.sh
 
 bash /root/vless-reality-auto-install.sh
@@ -178,7 +179,9 @@ bash /root/vless-reality-auto-install.sh
 如果服务端已经搭建完成，只是旧版本目录里只有 `.txt` 和 `.png`，不需要重新安装、不需要重启 Xray。使用最新脚本的导出模式：
 
 ```bash
-bash <(curl -fsSL "https://raw.githubusercontent.com/qy3108/vless-reality-auto-install/main/vless-reality-auto-install.sh") --export-clients
+curl -fL -H 'Cache-Control: no-cache' "https://raw.githubusercontent.com/qy3108/vless-reality-auto-install/main/vless-reality-auto-install.sh" -o /root/vless-reality-auto-install.sh
+grep -q -- '--export-clients' /root/vless-reality-auto-install.sh || { echo '下载到的脚本不含导出功能，请重新下载或检查缓存。'; exit 1; }
+bash /root/vless-reality-auto-install.sh --export-clients
 ```
 
 该模式仅读取：
