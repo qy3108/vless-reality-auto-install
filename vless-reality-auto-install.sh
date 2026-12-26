@@ -941,40 +941,317 @@ EOF
 }
 
 generate_qr() {
-    log '生成客户端标准 VLESS 分享链接与二维码。'
-    python3 - "$STATE_FILE" "$SHARE_DIR" "$DOMAIN" "$VLESS_PORT" <<'PY'
-import json,os,sys,urllib.parse
-state_path,out,host,port=sys.argv[1:]; os.makedirs(out,mode=0o700,exist_ok=True)
-s=json.load(open(state_path)); clients=s.get('clients',[])
+    log '生成客户端分享链接、二维码、Xray JSON、Mihomo YAML 和参数说明。'
+    python3 - "$STATE_FILE" "$SHARE_DIR" "$DOMAIN" "$VLESS_PORT" "$XRAY_CONFIG" <<'PY'
+import json, os, re, sys, urllib.parse
+
+state_path, out, host, port, config_path = sys.argv[1:]
+os.makedirs(out, mode=0o700, exist_ok=True)
+os.chmod(out, 0o700)
+
+with open(state_path, encoding='utf-8') as f:
+    state = json.load(f)
+with open(config_path, encoding='utf-8') as f:
+    server_config = json.load(f)
+
+clients = state.get('clients', [])
 if not clients:
-    raise SystemExit('没有客户端 UUID，不能生成二维码')
-# Remove stale generated client files; keep unrelated files.
-for n in os.listdir(out):
-    if n.endswith(('.txt','.png')):
-        p=os.path.join(out,n)
-        if os.path.isfile(p):
-            os.remove(p)
-readme=['VLESS + Vision + REALITY share links',f'Address: {host}:{port}',f'SNI: {host}',f'MinClientVer: {s.get("minClientVer","1.8.2")}',f'Egress family: IPv{s.get("egressFamily","?")}', '']
-for i,c in enumerate(clients,1):
-    remark=c.get('remark') or c.get('email') or f'Client-{i:02d}'
-    q=urllib.parse.urlencode([('encryption','none'),('flow','xtls-rprx-vision'),('security','reality'),('sni',host),('fp','chrome'),('support-x25519mlkem768','true'),('pbk',s['publicKey']),('sid',s['shortId']),('type','tcp')])
-    uri=f'vless://{c["id"]}@{host}:{port}?{q}#{urllib.parse.quote(remark,safe="")}'
-    name=f'client-{i:02d}'
-    open(os.path.join(out,name+'.txt'),'w').write(uri+'\n')
-    readme += [f'{name} ({remark}):',uri,'']
-open(os.path.join(out,'README.txt'),'w').write('\n'.join(readme))
+    raise SystemExit('没有客户端 UUID，不能生成客户端配置。')
+
+managed_tags = {'vless-reality-v4-in', 'vless-reality-v6-in'}
+managed = [
+    item for item in server_config.get('inbounds', [])
+    if isinstance(item, dict)
+    and item.get('tag') in managed_tags
+    and item.get('protocol') == 'vless'
+    and int(item.get('port', 0)) == int(port)
+]
+if len(managed) != 1:
+    raise SystemExit('无法唯一定位本项目受管 VLESS 入站，拒绝生成客户端文件。')
+
+inbound = managed[0]
+stream = inbound.get('streamSettings', {})
+reality = stream.get('realitySettings', {})
+if stream.get('security') != 'reality' or not reality:
+    raise SystemExit('受管入站不是 REALITY 配置，拒绝生成客户端文件。')
+if host not in reality.get('serverNames', []):
+    raise SystemExit('输入域名与服务端 REALITY serverNames 不一致。')
+
+public_key = state.get('publicKey')
+short_id = state.get('shortId')
+if not public_key or not short_id:
+    raise SystemExit('state.json 缺少 REALITY 公钥或 Short ID。')
+
+min_client_ver = reality.get('minClientVer') or '未设置'
+egress_family = state.get('egressFamily', '?')
+
+# Only remove files owned by this exporter. Leave unrelated files untouched.
+owned = re.compile(r'client-\d{2}(?:\.txt|\.png|-xray\.json|-mihomo\.yaml|-details\.txt)$')
+for filename in os.listdir(out):
+    if owned.fullmatch(filename):
+        target = os.path.join(out, filename)
+        if os.path.isfile(target):
+            os.remove(target)
+
+def q(value):
+    # JSON double-quoted strings are valid YAML double-quoted scalars.
+    return json.dumps(str(value), ensure_ascii=False)
+
+summary = [
+    'VLESS + Vision + REALITY 客户端配置',
+    f'服务器地址：{host}:{port}',
+    f'REALITY SNI：{host}',
+    '协议：VLESS',
+    '传输：TCP / RAW（客户端软件按各自格式填写）',
+    '安全层：REALITY',
+    'Flow：xtls-rprx-vision',
+    'TLS Fingerprint：chrome',
+    f'服务端 minClientVer：{min_client_ver}',
+    f'服务端出站地址族：IPv{egress_family}',
+    '',
+    '每个客户端文件：',
+    '  .txt             通用 vless:// 分享链接（小火箭等扫码/粘贴导入）',
+    '  .png             对应二维码',
+    '  -xray.json       Xray 客户端完整配置（本机 SOCKS 10808 / HTTP 10809）',
+    '  -mihomo.yaml     Mihomo 独立最小配置文件',
+    '  -details.txt     中文逐项参数说明',
+    '',
+    '安全提示：客户端文件含 UUID，按密码类资料保管；不要公开上传。',
+    '兼容提示：Mihomo 官方文档不保证与 Xray-core 26.7.11+ REALITY 服务端兼容。',
+    'Mihomo YAML 是按现行配置字段导出的模板；文件格式正确不代表该 Xray 版本一定能完成握手。',
+    ''
+]
+
+for index, client in enumerate(clients, 1):
+    if not isinstance(client, dict) or not client.get('id'):
+        raise SystemExit(f'第 {index} 个客户端记录缺少 UUID。')
+
+    uid = str(client['id'])
+    remark = str(client.get('remark') or client.get('email') or f'Client-{index:02d}')
+    basename = f'client-{index:02d}'
+
+    query = urllib.parse.urlencode([
+        ('encryption', 'none'),
+        ('flow', 'xtls-rprx-vision'),
+        ('security', 'reality'),
+        ('sni', host),
+        ('fp', 'chrome'),
+        ('support-x25519mlkem768', 'true'),
+        ('pbk', public_key),
+        ('sid', short_id),
+        ('type', 'tcp')
+    ])
+    uri = f'vless://{uid}@{host}:{port}?{query}#{urllib.parse.quote(remark, safe="")}'
+
+    with open(os.path.join(out, basename + '.txt'), 'w', encoding='utf-8') as f:
+        f.write(uri + '\n')
+
+    # A standalone Xray client profile with local SOCKS5 and HTTP inbound ports.
+    xray_client = {
+        'log': {'loglevel': 'warning'},
+        'inbounds': [
+            {
+                'tag': 'socks-in',
+                'listen': '127.0.0.1',
+                'port': 10808,
+                'protocol': 'socks',
+                'settings': {'auth': 'noauth', 'udp': True, 'userLevel': 0},
+                'sniffing': {
+                    'enabled': True,
+                    'destOverride': ['http', 'tls', 'quic'],
+                    'routeOnly': True
+                }
+            },
+            {
+                'tag': 'http-in',
+                'listen': '127.0.0.1',
+                'port': 10809,
+                'protocol': 'http',
+                'settings': {}
+            }
+        ],
+        'outbounds': [
+            {
+                'tag': 'proxy',
+                'protocol': 'vless',
+                'settings': {
+                    'vnext': [{
+                        'address': host,
+                        'port': int(port),
+                        'users': [{
+                            'id': uid,
+                            'encryption': 'none',
+                            'flow': 'xtls-rprx-vision'
+                        }]
+                    }]
+                },
+                'streamSettings': {
+                    'network': 'raw',
+                    'security': 'reality',
+                    'realitySettings': {
+                        'serverName': host,
+                        'fingerprint': 'chrome',
+                        'password': public_key,
+                        'shortId': short_id
+                    }
+                }
+            }
+        ],
+        'routing': {
+            'domainStrategy': 'AsIs',
+            'rules': [{
+                'type': 'field',
+                'inboundTag': ['socks-in', 'http-in'],
+                'outboundTag': 'proxy'
+            }]
+        }
+    }
+    xray_path = os.path.join(out, basename + '-xray.json')
+    with open(xray_path, 'w', encoding='utf-8') as f:
+        json.dump(xray_client, f, indent=2, ensure_ascii=False)
+        f.write('\n')
+
+    # Mihomo profile. Upstream currently does not promise compatibility with Xray 26.7.11+.
+    mihomo_lines = [
+        '# Mihomo minimal profile generated by vless-reality-auto-install',
+        '# Compatibility note: current Mihomo docs do not guarantee Xray-core 26.7.11+ REALITY compatibility.',
+        'mixed-port: 7890',
+        'allow-lan: false',
+        'mode: rule',
+        'log-level: warning',
+        'proxies:',
+        f'  - name: {q(remark)}',
+        '    type: vless',
+        f'    server: {q(host)}',
+        f'    port: {int(port)}',
+        f'    uuid: {q(uid)}',
+        '    encryption: none',
+        '    flow: xtls-rprx-vision',
+        '    network: tcp',
+        '    udp: true',
+        '    tls: true',
+        f'    servername: {q(host)}',
+        '    client-fingerprint: chrome',
+        '    reality-opts:',
+        f'      public-key: {q(public_key)}',
+        f'      short-id: {q(short_id)}',
+        '      support-x25519mlkem768: true',
+        'proxy-groups:',
+        '  - name: PROXY',
+        '    type: select',
+        f'    proxies: [{q(remark)}]',
+        'rules:',
+        '  - MATCH,PROXY',
+        ''
+    ]
+    mihomo_path = os.path.join(out, basename + '-mihomo.yaml')
+    with open(mihomo_path, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(mihomo_lines))
+
+    details = [
+        f'客户端：{remark}',
+        f'服务器地址：{host}',
+        f'服务器端口：{port}',
+        f'UUID：{uid}',
+        '协议：VLESS',
+        '加密：none',
+        'Flow：xtls-rprx-vision',
+        '传输方式：TCP（Xray 配置内部使用 RAW）',
+        '安全层：REALITY',
+        f'SNI / serverName：{host}',
+        'TLS Fingerprint：chrome',
+        f'REALITY Public Key：{public_key}',
+        f'REALITY Short ID：{short_id}',
+        f'服务端 minClientVer：{min_client_ver}',
+        '分享链接扩展参数 support-x25519mlkem768：true',
+        '',
+        '文件用途：',
+        f'  {basename}.txt：小火箭、V2RayN 等支持 VLESS REALITY 的客户端可扫码或粘贴导入。',
+        f'  {basename}.png：对应二维码。',
+        f'  {basename}-xray.json：Xray 客户端完整配置；本机 SOCKS5 监听 127.0.0.1:10808，HTTP 监听 127.0.0.1:10809。',
+        f'  {basename}-mihomo.yaml：Mihomo 最小配置文件，可作为独立配置导入；如合并到已有配置，只复制 proxies 下的节点条目，并自行加入代理组。',
+        '',
+        '重要兼容说明：',
+        'Mihomo 官方文档目前明确提示，不保证与 Xray-core 26.7.11 及以上版本的 REALITY 服务端兼容。',
+        '本服务器脚本的 Xray 最低版本为 26.9.9；minClientVer=1.8.2 不能绕过上述握手兼容问题。',
+        '因此 Mihomo YAML 仅作为配置导出，不代表当前 Mihomo 一定可以连接此 Xray 服务端。',
+        'Xray JSON 使用当前 Xray REALITY 客户端字段 password 存放服务端公钥；它不是服务端私钥。',
+        '',
+        '保密：此文件包含 UUID。请勿放入公开仓库或发给不可信的人。'
+    ]
+    details_path = os.path.join(out, basename + '-details.txt')
+    with open(details_path, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(details) + '\n')
+
+    summary += [
+        f'{basename}（{remark}）',
+        f'  分享链接：{basename}.txt',
+        f'  二维码：{basename}.png',
+        f'  Xray：{basename}-xray.json',
+        f'  Mihomo：{basename}-mihomo.yaml',
+        f'  参数说明：{basename}-details.txt',
+        ''
+    ]
+
+with open(os.path.join(out, 'README.txt'), 'w', encoding='utf-8') as f:
+    f.write('\n'.join(summary))
+
+for filename in os.listdir(out):
+    if filename == 'README.txt' or owned.fullmatch(filename):
+        target = os.path.join(out, filename)
+        if os.path.isfile(target):
+            os.chmod(target, 0o600)
 PY
+
     local file link png n=0
     while IFS= read -r -d '' file; do
-        link="$(cat "$file")"; png="${file%.txt}.png"
+        link="$(cat "$file")"
+        png="\${file%.txt}.png"
         qrencode -o "$png" -s 10 -m 4 -l H "$link" || die "二维码生成失败：$png"
         [[ -s "$png" ]] || die "二维码文件为空：$png"
         chmod 600 "$file" "$png"
         n=$((n+1))
     done < <(find "$SHARE_DIR" -maxdepth 1 -type f -name 'client-*.txt' -print0 | sort -z)
     (( n > 0 )) || die '没有生成二维码。'
-    chmod 600 "$SHARE_DIR/README.txt"; chmod 700 "$SHARE_DIR"
-    log "已生成 ${n} 个二维码 PNG，目录：${SHARE_DIR}"
+    chmod 600 "$SHARE_DIR/README.txt"
+    chmod 700 "$SHARE_DIR"
+    log "已生成 $n 套客户端文件（分享链接、二维码、Xray JSON、Mihomo YAML、中文参数说明），目录：$SHARE_DIR"
+}
+
+export_clients_existing() {
+    (( EUID == 0 )) || die '请使用 root 运行。'
+    command -v python3 >/dev/null 2>&1 || die '缺少 python3。'
+    command -v qrencode >/dev/null 2>&1 || die '缺少 qrencode；请先执行 apt-get install -y qrencode。'
+    [[ -s "$STATE_FILE" ]] || die "状态文件不存在：$STATE_FILE"
+    [[ -s "$XRAY_CONFIG" ]] || die "Xray 配置不存在：$XRAY_CONFIG"
+
+    local metadata
+    metadata="$(python3 - "$XRAY_CONFIG" "$STATE_FILE" "$TAG4" "$TAG6" <<'PY'
+import json,sys
+config_path,state_path,tag4,tag6=sys.argv[1:]
+with open(config_path,encoding='utf-8') as f: config=json.load(f)
+with open(state_path,encoding='utf-8') as f: state=json.load(f)
+if not state.get('publicKey') or not state.get('shortId') or not state.get('clients'):
+    raise SystemExit('state.json 缺少公钥、Short ID 或客户端记录')
+tags={tag4,tag6}
+items=[x for x in config.get('inbounds',[]) if isinstance(x,dict) and x.get('tag') in tags]
+if len(items)!=1:
+    raise SystemExit('无法唯一定位本项目受管 Xray 入站')
+item=items[0]
+reality=item.get('streamSettings',{}).get('realitySettings',{})
+names=reality.get('serverNames',[])
+if item.get('protocol')!='vless' or item.get('streamSettings',{}).get('security')!='reality' or not names:
+    raise SystemExit('受管入站不是有效的 VLESS REALITY 配置')
+print(names[0]+'\\t'+str(item.get('port',443)))
+PY
+)" || die '无法从现有 Xray 配置读取节点域名和端口。'
+
+    IFS=$'\t' read -r DOMAIN VLESS_PORT <<< "$metadata"
+    valid_domain "$DOMAIN" || die '现有 Xray 配置中的 REALITY serverName 无效。'
+    valid_port "$VLESS_PORT" || die '现有 Xray 配置中的端口无效。'
+    log "从现有 Xray 配置读取节点：$DOMAIN:$VLESS_PORT"
+    generate_qr
+    log '客户端配置已重新导出；没有重装或重启 Xray。'
 }
 
 show_qr() {
@@ -1057,4 +1334,22 @@ EOF
     show_qr
 }
 
-main "$@"
+case "\${1:-}" in
+    --export-clients)
+        [[ $# -eq 1 ]] || die '用法：--export-clients'
+        export_clients_existing
+        ;;
+    --help|-h)
+        cat <<'HELP'
+用法：
+  bash vless-reality-auto-install.sh
+      安装或更新本项目服务端配置。
+
+  bash vless-reality-auto-install.sh --export-clients
+      只根据现有 state.json 和 Xray 配置重新生成客户端文件，不重装或重启 Xray。
+HELP
+        ;;
+    *)
+        main "$@"
+        ;;
+esac
