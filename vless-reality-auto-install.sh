@@ -371,7 +371,7 @@ EOF
 install_acme_sh() {
     local core="$TMP_DIR/acme.sh"
     local source_dir="$TMP_DIR/acme.sh-source"
-    local url source_version downloaded=0
+    local url source_version downloaded=0 bytes first_line
 
     # This project uses HTTP-01 webroot only. Download the official acme.sh
     # core script directly; avoid GitHub archive/codeload endpoints which may
@@ -390,7 +390,9 @@ install_acme_sh() {
                 downloaded=1
                 break
             fi
-            warn '下载内容不是完整、可执行的官方 acme.sh 主程序，尝试备用源。'
+            bytes="$(wc -c < "$core" 2>/dev/null || echo 0)"
+            first_line="$(head -n 1 "$core" 2>/dev/null | cut -c1-160 || true)"
+            warn "下载内容校验失败（${bytes} bytes，首行：${first_line:-<empty>}），尝试备用源。"
         else
             warn '官方 acme.sh 主程序下载失败，尝试备用源。'
         fi
