@@ -65,7 +65,9 @@ Mihomo 的 REALITY 客户端版本目前为 `1.8.2`，而 Xray-core v26.7.11+ �
 ### Nginx 与证书
 
 - 安装 Nginx，并配置 HTTP-01 Webroot。
-- 使用 acme.sh 和 Let's Encrypt 申请 ECDSA P-384 证书。
+- 从 acmesh-official/acme.sh 的 GitHub 官方源码压缩包安装 acme.sh；下载后先检查压缩包目录结构、必要文件和主脚本语法，再从本地源码执行安装，避免将下载错误页直接通过 shell 管道执行。
+- 安装到 `/root/.acme.sh/`，保留 acme.sh 自带的每日证书续期 cron；不依赖 `get.acme.sh` 引导脚本的二次 raw.githubusercontent.com 下载。
+- 使用 acme.sh 和 Let's Encrypt HTTP-01 申请 ECDSA P-384 证书。
 - 配置本机 `127.0.0.1:8443` TLS 回落与静态网页。
 - 公网 TCP 80 用于 HTTP-01 证书签发和续期；公网 TCP 443 由 Xray 使用。
 - 回落网页仅用于本地 TLS 回落响应，不应视为隐藏 IP 或防止封锁的保证。
