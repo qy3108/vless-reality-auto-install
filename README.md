@@ -184,7 +184,7 @@ if obj.get("encoding") != "base64" or not obj.get("content"):
 
 data = base64.b64decode("".join(obj["content"].split()), validate=True)
 actual = hashlib.sha1(
-    b"blob " + str(len(data)).encode("ascii") + b"\\0" + data
+    b"blob " + str(len(data)).encode("ascii") + b"\0" + data
 ).hexdigest()
 
 if actual != obj.get("sha"):
