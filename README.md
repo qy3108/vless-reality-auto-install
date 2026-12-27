@@ -154,58 +154,13 @@ REALITY 回落网页只是本机 Nginx 返回的站点内容，不是独立的�
 
 ## 安装
 
-以 root 身份执行。推荐通过 GitHub API 获取主分支文件，避免 VPS 到 `raw.githubusercontent.com` 的线路返回 HTTP 503 时无法下载。下载完成后会使用 Git Blob SHA-1 校验文件，再进行 Bash 语法检查：
+新 VPS 以 root 身份执行下面这一条命令。通过 GitHub Contents API 直接获取原始脚本内容，不依赖 \`raw.githubusercontent.com\`；下载后先检查 Bash 语法，通过才执行：
 
 ```bash
-apt-get update
-apt-get install -y curl ca-certificates python3
-
-set -euo pipefail
-TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
-
-API_URL="https://api.github.com/repos/qy3108/vless-reality-auto-install/contents/vless-reality-auto-install.sh?ref=main"
-
-curl -fLsS --retry 5 --retry-all-errors --retry-delay 3 \\
-  --connect-timeout 10 --max-time 180 \\
-  -H "Accept: application/vnd.github+json" \\
-  -H "Cache-Control: no-cache" \\
-  "$API_URL" -o "$TMP_DIR/script.json"
-
-python3 - "$TMP_DIR/script.json" "$TMP_DIR/vless-reality-auto-install.sh" <<'PY'
-import base64, hashlib, json, sys
-
-source, destination = sys.argv[1:]
-with open(source, encoding="utf-8") as f:
-    obj = json.load(f)
-
-if obj.get("encoding") != "base64" or not obj.get("content"):
-    raise SystemExit("GitHub API 没有返回可用的 base64 文件内容")
-
-data = base64.b64decode("".join(obj["content"].split()), validate=True)
-actual = hashlib.sha1(
-    b"blob " + str(len(data)).encode("ascii") + b"\0" + data
-).hexdigest()
-
-if actual != obj.get("sha"):
-    raise SystemExit("Git Blob SHA-1 校验失败，拒绝执行")
-
-if b"--export-clients" not in data:
-    raise SystemExit("下载文件缺少客户端导出功能，拒绝执行")
-
-with open(destination, "wb") as f:
-    f.write(data)
-
-print("GitHub 文件校验通过：", actual)
-PY
-
-bash -n "$TMP_DIR/vless-reality-auto-install.sh"
-install -m 700 "$TMP_DIR/vless-reality-auto-install.sh" /root/vless-reality-auto-install.sh
-
-bash /root/vless-reality-auto-install.sh
+apt-get update && apt-get install -y curl ca-certificates && curl -fLsS --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 10 --max-time 180 -H "Accept: application/vnd.github.raw+json" "https://api.github.com/repos/qy3108/vless-reality-auto-install/contents/vless-reality-auto-install.sh?ref=main" -o /root/vless-reality-auto-install.sh && bash -n /root/vless-reality-auto-install.sh && bash /root/vless-reality-auto-install.sh
 ```
 
-如果 API 下载也失败，可再尝试 GitHub 网页文件地址或 jsDelivr 镜像；不要把 503 的错误页当成脚本执行。
+这是一条连续命令：任何下载失败或语法检查失败都会停止，不会继续执行安装。GitHub API 也可能受到网络故障或限流影响；重试仍失败时，应先检查 VPS 到 \`api.github.com\` 的 HTTPS 连接。
 
 安装过程会交互确认 SSH TCP 端口、监听地址族、VPS 公网地址、Cloudflare 子域名、证书通知邮箱、双栈出站地址族以及客户端账号数量和备注前缀。
 
