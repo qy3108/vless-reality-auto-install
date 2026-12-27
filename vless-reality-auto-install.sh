@@ -1211,7 +1211,14 @@ PY
         [[ -s "$png" ]] || die "二维码文件为空：$png"
         chmod 600 "$file" "$png"
         n=$((n+1))
-    done < <(find "$SHARE_DIR" -maxdepth 1 -type f -name 'client-*.txt' -print0 | sort -z)
+    done < <(
+        find "$SHARE_DIR" -maxdepth 1 -type f -name 'client-*.txt' -print0 |
+        while IFS= read -r -d '' candidate; do
+            base="$(basename "$candidate")"
+            [[ "$base" =~ ^client-[0-9]{2,3}\.txt$ ]] || continue
+            printf '%s\0' "$candidate"
+        done | sort -z
+    )
     (( n > 0 )) || die '没有生成二维码。'
     chmod 600 "$SHARE_DIR/README.txt"
     chmod 700 "$SHARE_DIR"
@@ -1267,7 +1274,14 @@ show_qr() {
         printf '\n\033[1;33m%s\033[0m\n' "$(basename "${file%.txt}")" > /dev/tty
         qrencode -t ANSIUTF8 -m 2 "$link" > /dev/tty || warn "终端显示失败：${file%.txt}.png"
         printf '\n' > /dev/tty
-    done < <(find "$SHARE_DIR" -maxdepth 1 -type f -name 'client-*.txt' -print0 | sort -z)
+    done < <(
+        find "$SHARE_DIR" -maxdepth 1 -type f -name 'client-*.txt' -print0 |
+        while IFS= read -r -d '' candidate; do
+            base="$(basename "$candidate")"
+            [[ "$base" =~ ^client-[0-9]{2,3}\.txt$ ]] || continue
+            printf '%s\0' "$candidate"
+        done | sort -z
+    )
     printf '\033[1;36mPNG 文件保存在：%s\033[0m\n\n' "$SHARE_DIR" > /dev/tty
 }
 
